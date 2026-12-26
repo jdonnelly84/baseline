@@ -12,6 +12,7 @@
     set(k, v) { try { localStorage.setItem('baseline.' + k, JSON.stringify(v)); } catch (e) { /* storage unavailable */ } },
   };
   const S = {
+    openTie: null, tieStage: 'All',   // team events: the tie opened up, and the stage shown
     tab: store.get('tab', 'scores'),
     view: null,                       // { type: 'tournament', id, sub }
     scoresSub: 'all',
@@ -33,7 +34,7 @@
     sheet: null,
     addQuery: '',
   };
-  const dataFor = (id) => (/^W\d/.test(id || '') ? DW : DA) || D;
+  const dataFor = (id) => (/^(W\d|m:wta)/.test(id || '') ? DW : DA) || D;
   function withD(data, fn) { const save = D; D = data || save; try { return fn(); } finally { D = save; } }
   const tz = () => S.tz || Intl.DateTimeFormat().resolvedOptions().timeZone || 'Pacific/Auckland';
   const nowRef = () => (D && D.source === 'snapshot' ? new Date(D.generatedAt) : new Date());
@@ -74,10 +75,14 @@
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmtNum = (n) => (n == null ? '–' : Number(n).toLocaleString('en-NZ'));
   const catClass = (t) => ({ GS: 'GS', '1000': 'm1000', '500': 'a500', '250': 'a250', '125': 'a125' }[t] || '');
-  const catLabel = (t) => ({ GS: 'GS', '1000': '1000', '500': '500', '250': '250', WC: 'FINALS', XXI: 'NEXTGEN', BJK: 'BJK CUP', '125': '125', DCR: 'DAVIS', UC: 'UNITED', LVR: 'LAVER' }[t] || t);
-  const tById = (id) => D.tournaments.find((t) => t.id === String(id));
-  const player = (id) => (id && D.players[id]) || null;
-  const pname = (p) => (p && (player(p.id)?.name || p.name)) || 'TBA';
+  // team events and exhibitions go by their name, tournaments by their city
+  const byName = (t) => t.extra || ['UC', 'LVR', 'DCR', 'BJK', 'EXH', 'UTS'].includes(t.type);
+  const evName = (t) => (byName(t) ? t.name : t.city);
+  const evWhere = (t) => (byName(t) ? (t.extra ? t.location : t.city) : t.name);
+  const catLabel = (t) => ({ GS: 'GS', '1000': '1000', '500': '500', '250': '250', WC: 'FINALS', XXI: 'NEXTGEN', BJK: 'BJK CUP', '125': '125', DCR: 'DAVIS', UC: 'UNITED', LVR: 'LAVER', EXH: 'EXHIB', UTS: 'UTS' }[t] || t);
+  const tById = (id) => D.tournaments.find((t) => t.id === String(id)) || (D.undated || []).find((t) => t.id === String(id));
+  const player = (id) => (id && (D.players[id] || (DA && DA.players[id]) || (DW && DW.players[id]))) || null; // mixed team events show both tours
+  const pname = (p) => (p && (player(p.id)?.name || p.name || [p.first, p.last].filter(Boolean).join(' '))) || 'TBA';
   const shortName = (p) => { const pl = player(p?.id); if (pl?.short) return pl.short; if (p?.last && p?.first) return p.first[0] + '. ' + p.last; const n = pname(p); const parts = n.split(' '); return parts.length > 1 && !n.includes('.') ? parts[0][0] + '. ' + parts.slice(1).join(' ') : n; };
   const isFav = (id) => id && S.favs.includes(id);
   const teamHasFav = (t) => (t?.players || []).some((p) => isFav(p.id));
@@ -120,7 +125,7 @@
   // Dates and times ---------------------------------------------------
   const dateFrom = (iso) => new Date(iso + 'T12:00:00Z');
   const fmtDay = (iso, opts = { day: 'numeric', month: 'short' }) => dateFrom(iso).toLocaleDateString('en-NZ', { ...opts, timeZone: 'UTC' });
-  const fmtRange = (t) => { if (!t.start) return t.dates; const a = dateFrom(t.start), b = dateFrom(t.end); const sm = a.getUTCMonth() === b.getUTCMonth(); return sm ? `${a.getUTCDate()}–${fmtDay(t.end)}` : `${fmtDay(t.start)} – ${fmtDay(t.end)}`; };
+  const fmtRange = (t) => { if (!t.start) return t.dates; const a = dateFrom(t.start), b = dateFrom(t.end); const sm = a.getUTCMonth() === b.getUTCMonth(); if (t.start === t.end) return fmtDay(t.start); return sm ? `${a.getUTCDate()}–${fmtDay(t.end)}` : `${fmtDay(t.start)} – ${fmtDay(t.end)}`; };
   const fmtTime = (utc) => new Date(utc).toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit', timeZone: tz() }).replace(' ', '').toLowerCase();
   const fmtWeekday = (utc) => new Date(utc).toLocaleDateString('en-NZ', { weekday: 'short', day: 'numeric', month: 'short', timeZone: tz() });
   const tzName = () => { try { return new Intl.DateTimeFormat('en-NZ', { timeZone: tz(), timeZoneName: 'short' }).formatToParts(new Date()).find((p) => p.type === 'timeZoneName').value; } catch (e) { return tz(); } };
@@ -129,11 +134,12 @@
   const dayLabel = (date, day) => [(date || '').replace(/,? \d{4}$/, '').replace(/^(\w+),/, '$1').replace(/(\d+) (\w{3})\w*/, '$1 $2'), day].filter(Boolean).join(' · ');
   function tournamentState(t) {
     const today = nowRef().toISOString().slice(0, 10);
-    if (D.live[t.id] || (t.start <= today && t.end >= today)) return 'live';
-    if (t.end < today) return 'past';
+    // the live feed lists an event days before it starts: that alone isn't "on now"
+    if (t.start && ((D.live[t.id] && (D.live[t.id].matches.length || nearNow(t, 1, 0))) || (t.start <= today && t.end >= today))) return 'live';
+    if (t.end && t.end < today) return 'past';
     return 'upcoming';
   }
-  const currentEvents = () => D.tournaments.filter((t) => D.events[t.id] || D.live[t.id]).sort((a, b) => (b.end > a.end) - (a.end > b.end) || ({ '1000': 0, '500': 1, '250': 2 }[a.type] ?? 3) - ({ '1000': 0, '500': 1, '250': 2 }[b.type] ?? 3));
+  const currentEvents = () => D.tournaments.filter((t) => D.events[t.id] || (D.live[t.id] && (D.live[t.id].matches.length || nearNow(t, 5, 3))) || (X(t.id) && nearNow(t))).sort((a, b) => (b.end > a.end) - (a.end > b.end) || ({ '1000': 0, '500': 1, '250': 2 }[a.type] ?? 3) - ({ '1000': 0, '500': 1, '250': 2 }[b.type] ?? 3));
 
   // ---------------------------------------------------------------- match model
   // Normalises live-feed, results and draw matches into one shape.
@@ -176,15 +182,16 @@
   function statusLabel(m) {
     return { live: '<span class="pill live">Live</span>', warmup: '<span class="pill warn">Warm-up</span>', oncourt: '<span class="pill warn">On court</span>', suspended: '<span class="pill warn">Suspended</span>', delayed: '<span class="pill warn">Delayed</span>', finished: '<span class="pill done">Final</span>' }[m.status] || '';
   }
-  function matchCard(m, { showEvent = true } = {}) {
+  function matchCard(m, { showEvent = true, plain = false } = {}) {
     const t = tById(m.tid); const on = isOn(m);
     const fav = teamHasFav(m.a) || teamHasFav(m.b);
     const dur = m.duration && m.duration !== '00:00:00' ? m.duration.replace(/^0(\d):/, '$1:').replace(/:\d\d$/, '') : '';
     const msg = on && m.message ? m.message : m.status === 'finished' && /^(Retired|Walkover)$/.test(m.message || '') ? m.message : m.status === 'finished' && m.date ? m.date : '';
-    return `<article class="match ${fav ? 'fav' : ''}">
-      <div class="m-head"><div class="l">${showEvent && t ? `<span class="cat ${catClass(t.type)}" style="min-width:30px;height:18px;font-size:11px">${catLabel(t.type)}</span><span class="t">${esc(t.city)} · ${esc(roundShort(m.round))}</span>` : `<span class="t">${esc(m.round || '')}</span>`}${m.court ? `<span class="t">· ${esc(m.court)}</span>` : ''}</div><div class="r">${!msg && dur ? `<span class="num dur">${esc(dur)}</span>` : ''}${statusLabel(m)}</div></div>
+    return `<article class="match ${fav ? 'fav' : ''}" ${plain ? '' : matchKey(m)}>
+      <div class="m-head"><div class="l">${showEvent && t ? `<span class="cat ${catClass(t.type)}" style="min-width:30px;height:18px;font-size:11px">${catLabel(t.type)}</span><span class="t">${esc(evName(t))} · ${esc(roundShort(m.round))}</span>` : `<span class="t">${esc(m.round || '')}</span>`}${m.court ? `<span class="t">· ${esc(m.court)}</span>` : ''}</div><div class="r">${!msg && dur ? `<span class="num dur">${esc(dur)}</span>` : ''}${statusLabel(m)}</div></div>
       ${teamRow(m.a, m.b, { won: m.winner === 0, lost: m.winner === 1, serving: on && m.server === 1 && m.status === 'live', live: m.status === 'live', game: m.a?.game })}
       ${teamRow(m.b, m.a, { won: m.winner === 1, lost: m.winner === 0, serving: on && m.server === 2 && m.status === 'live', live: m.status === 'live', game: m.b?.game })}
+      ${m.status === 'finished' || plain ? '' : chanceBar(m)}
       ${msg ? `<div class="m-foot"><span class="msg">${esc(msg)}</span><span class="num">${dur ? esc(dur) : ''}</span></div>` : ''}
     </article>`;
   }
@@ -209,8 +216,8 @@
     const when = m.utc ? `${fmtTime(m.utc)}<small>${m.suffix === 'Not Before' ? 'Not before' : 'Starts'}</small>` : `<span style="font-size:13px">Next</span><small>${m.estUtc ? '≈ ' + fmtTime(m.estUtc) : 'Followed by'}</small>`;
     const side = (t) => (t.players.length ? t.players.map((p) => `${flag(p.country)}<span class="nm clickable" data-player="${esc(p.id || '')}">${esc(p.name && p.name.includes('.') ? pname(p).includes('.') ? p.name : shortName(p) : pname(p))}</span>`).join('<span class="muted">/</span>') : '<span class="nm muted">TBD</span>') + (t.seed ? ` <span class="muted" style="font-weight:600;font-size:12px">(${t.seed})</span>` : t.entry ? ` <span class="muted" style="font-weight:600;font-size:12px">(${esc(t.entry)})</span>` : '');
     const done = /defeat/i.test(m.status);
-    return `<div class="sched ${fav ? 'fav' : ''}"><div class="time num">${when}</div><div class="vs">
-      <div class="line">${side(m.a)}</div><div class="line">${side(m.b)}</div>
+    return `<div class="sched ${fav ? 'fav' : ''}" ${matchKey(m)}><div class="time num">${when}</div><div class="vs">
+      <div class="line">${side(m.a)}</div><div class="line">${side(m.b)}</div>${done || m.score ? '' : chanceBar(m)}
       <div class="res">${esc(m.round || '')}${done ? ` · ${esc(m.a.players.map(shortName).join('/'))} won ${esc(formatScore(m.score))}` : m.score ? ' · ' + esc(formatScore(m.score)) : ''}</div></div></div>`;
   }
   const formatScore = (s) => (s || '').split(' ').map((x) => (/^\d\d+$/.test(x) ? x[0] + '-' + x.slice(1) : x)).join(' ');
@@ -229,13 +236,12 @@
     return { get: (k) => op('readonly', (s) => s.get(k)), set: (k, v) => op('readwrite', (s) => s.put(v, k)) };
   })();
   const espnMem = new Map();
-  async function espnJson(url, maxAge, shrink = (j) => j) {
+  async function espnJson(url, maxAge, shrink = (j) => j, getter = null) {
     const hit = espnMem.get(url) || await kv.get(url);
     if (hit && Date.now() - hit.t < maxAge) { espnMem.set(url, hit); return hit.v; }
     try {
-      const r = await fetch(url, { credentials: 'omit', cache: 'no-store' });
-      if (!r.ok) throw new Error('ESPN ' + r.status);
-      const rec = { t: Date.now(), v: shrink(await r.json()) };
+      let j; if (getter) j = await getter(); else { const r = await fetch(url, { credentials: 'omit', cache: 'no-store' }); if (!r.ok) throw new Error('ESPN ' + r.status); j = await r.json(); }
+      const rec = { t: Date.now(), v: shrink(j) };
       // fast-changing feeds (live scores) are kept in memory; the offline copy on the phone is refreshed every 2 minutes
       const prevRec = espnMem.get(url); espnMem.set(url, rec);
       if (maxAge >= 60e3 || !prevRec || !prevRec.saved || rec.t - prevRec.saved > 120e3) { rec.saved = rec.t; kv.set(url, rec); } else rec.saved = prevRec.saved;
@@ -407,7 +413,8 @@
   async function espnRefresh() { const save = D; D = DA; try { return await espnRefreshA(); } finally { if (D === DA) D = save; } }
   async function espnRefreshA() {
     const A = DA;
-    if (!A || !A.dataAt || Date.now() - new Date(D.dataAt) < 90 * 60e3) return false;
+    if (!A || !A.dataAt || Date.now() - new Date(D.dataAt) < 45 * 60e3) return false;
+    await staleFill(A).catch(() => {}); D = A;
     const today = new Date().toISOString().slice(0, 10);
     const ts = D.tournaments.filter((t) => ['250', '500', '1000', 'GS', 'WC', 'XXI'].includes(t.type) && t.start && t.start <= today && t.end >= new Date(Date.now() - 864e5).toISOString().slice(0, 10));
     if (!ts.length) return false;
@@ -427,8 +434,13 @@
         const have = (dbl ? E.resultsDbl : E.results) || [];
         if (days.reduce((n, d) => n + d.matches.length, 0) >= have.reduce((n, d) => n + d.matches.length, 0)) { E[dbl ? 'resultsDbl' : 'results'] = days; used = true; }
         // move this week's draw on: fill in finished matches and send winners through
+        if (!(dbl ? E.drawsDbl : E.draws) && !['WC', 'XXI'].includes(t.type)) { // no draw from the computer: at least every round's matches
+          const { order } = espnRounds(ev, dbl); const by = new Map();
+          ev.matches.filter((m) => m.dbl === dbl && m.a && m.b && !/Qualifying/.test(m.round)).forEach((m) => { const n = name(m.round); if (!by.has(n)) by.set(n, []); const x = fromEspn(m, t.id, n); by.get(n).push({ a: x.a, b: x.b, winner: x.winner, id: x.id }); });
+          if (by.size) { E[dbl ? 'drawsDbl' : 'draws'] = { loose: true, espn: true, rounds: [...by].sort((a, b) => order(a[0]) - order(b[0])).map(([n, matches]) => ({ name: n, matches })) }; used = true; }
+        }
         const dr = dbl ? E.drawsDbl : E.draws;
-        if (dr && dr.rounds) {
+        if (dr && dr.rounds && !dr.espn) {
           const key = (tm) => (tm && tm.players || []).map((p) => p.id || normName(p.name)).sort().join('|');
           const fin = new Map(); for (const m of done) { const x = fromEspn(m, t.id, ''); fin.set([key(x.a), key(x.b)].sort().join('#'), x); }
           dr.rounds.forEach((r, ri) => r.matches.forEach((m, mi) => {
@@ -454,6 +466,20 @@
     }
     if (used) D.espnAt = new Date().toISOString();
     return used;
+  }
+
+  // Computer off for a day or more: newer headlines and rankings from ESPN
+  async function staleFill(A) {
+    const age = Date.now() - new Date(A.dataAt);
+    if (age > 12 * 3600e3) {
+      const news = await espnJson(`${ESPN_ROOT}/atp/news`, 20 * 60e3, (j) => (j.articles || []).map((a) => ({ title: a.headline, url: a.links && a.links.web && a.links.web.href, img: a.images && a.images[0] && a.images[0].url, tag: a.type === 'Media' ? 'Video' : 'News', video: a.type === 'Media', author: a.byline || 'ESPN' })));
+      const have = new Set((A.news || []).map((n) => n.title)); A.news = [...news.filter((n) => n.url && n.title && !have.has(n.title)), ...(A.news || [])].slice(0, 40);
+    }
+    if (age > 4 * 864e5 && A.rankings && A.rankings.sgl) {
+      const rk = await espnJson(`${ESPN_ROOT}/atp/rankings?full=1`, 6 * 3600e3, (j) => { const R = (j.rankings && j.rankings[0]) || {}; return { at: (R.update || R.lastUpdated || '').slice(0, 10), rows: (R.ranks || []).map((x) => ({ rank: x.current, prev: x.previous, points: x.points, name: x.athlete && x.athlete.displayName })) }; });
+      const old = new Map(A.rankings.sgl.rows.map((r) => [r.players[0].id, r])); const rows = rk.rows.map((x) => { const id = idFor(x.name, A); if (!id) return null; const o = old.get(id) || {}; return { age: o.age, tourns: o.tourns, players: [{ id, name: (A.players[id] || {}).name || x.name, country: (A.players[id] || {}).country }], rank: x.rank, points: x.points, rankMove: x.prev ? x.prev - x.rank || null : null }; }).filter(Boolean);
+      if (rows.length > 60) { A.rankings.sgl = { ...A.rankings.sgl, asOf: rk.at || A.rankings.sgl.asOf, rows }; rows.forEach((r) => { if (A.players[r.players[0].id]) A.players[r.players[0].id].rank = r.rank; }); }
+    }
   }
 
   // Career numbers for the player sheet (ESPN; players in ESPN's top 150 or seen in its results)
@@ -745,7 +771,8 @@
   const wtaCurrent = (t) => { const now = Date.now(); return t.start && t.type !== 'UC' && dateFrom(t.start) - now < 1.5 * 864e5 && now - dateFrom(t.end) < 1.5 * 864e5; };
   // Everything the WTA side shows, built on the phone. matchesOnly: just re-read this week's tournaments (live scores).
   async function loadWta(prev, { matchesOnly = false } = {}) {
-    const base = SERVICE() + '/wta'; const yr = new Date().getFullYear();
+    const base = SERVICE() + '/wta'; const nowD = new Date(), late = nowD.getMonth() === 11 || (nowD.getMonth() === 10 && nowD.getDate() >= 18);
+    const yr = nowD.getFullYear() + (late ? 1 : 0); // once the season is over, show the next one
     let W;
     if (matchesOnly && prev) W = { ...prev, events: { ...prev.events }, live: {} };
     else {
@@ -756,9 +783,12 @@
         get(`${base}/rankings/doubles?page=0`, 3 * 3600e3, []), get(`${base}/rankings/doubles?page=1`, 3 * 3600e3, []),
         get(`${ESPN_ROOT}/wta/news`, 20 * 60e3, [], (j) => (j.articles || []).map((a) => ({ title: a.headline, url: a.links && a.links.web && a.links.web.href, img: a.images && a.images[0] && a.images[0].url, tag: a.type === 'Media' ? 'Video' : 'News', video: a.type === 'Media', author: a.byline || '' }))),
         get(`${base}/race/singles?page=0`, 3 * 3600e3, []), get(`${base}/race/singles?page=1`, 3 * 3600e3, []), get(`${base}/race/doubles?page=0`, 3 * 3600e3, []),
-        Promise.all([0, 1].map((p) => get(`${base}/tournaments?page=${p}&from=${yr - 1}-01-01&to=${yr - 1}-12-31`, 7 * 864e5, null))),
+        Promise.all([0, 1].map((p) => get(`${base}/tournaments?page=${p}&from=${yr - 1}-01-01&to=${yr - 1}-12-31`, late ? 12 * 3600e3 : 7 * 864e5, null))),
       ]);
-      const tournaments = pages.flatMap((p) => (p && p.content) || []).map(wtaTournament).filter((t) => t.start).sort((a, b) => (a.start > b.start) - (a.start < b.start));
+      const read = (ps) => ps.flatMap((p) => (p && p.content) || []).map(wtaTournament).filter((t) => t.start); const todayW = nowD.toISOString().slice(0, 10);
+      const old = read(last), next = read(pages); // still-running events of the old season stay until they're over
+      const over = next.length ? old.filter((t) => t.end >= addDays(todayW, -3)) : old; const keepIds = new Set(over.map((t) => t.id));
+      const tournaments = [...over, ...next.filter((t) => !keepIds.has(t.id))].sort((a, b) => (a.start > b.start) - (a.start < b.start));
       if (!tournaments.length) throw new Error('WTA calendar unavailable');
       const sgl = wtaRows([...(s0 || []), ...(s1 || [])]), dbl = wtaRows([...(d0 || []), ...(d1 || [])]);
       const asOf = (sgl[0] && sgl[0].at || '').slice(0, 10);
@@ -773,7 +803,7 @@
       // defending champions: last season's winners
       const champions = {};
       try {
-        last.flatMap((x) => (x && x.content) || []).forEach((t) => { const w = (t.winners || []).find((x) => x && x.singles && x.singles.player); const gid = t.tournamentGroup && t.tournamentGroup.id; if (w && gid) { const pl = w.singles.player; champions[String(gid)] = 'W' + pl.id; add({ id: 'W' + pl.id, name: pl.fullName, country: pl.countryCode }); } });
+        last.flatMap((x) => (x && x.content) || []).forEach((t) => { const w = (t.winners || []).find((x) => x && x.singles && x.singles.player); const gid = t.tournamentGroup && t.tournamentGroup.id; const shown = tournaments.find((x) => x.id === String(gid)); if (w && gid && shown && shown.year > t.year) { const pl = w.singles.player; champions[String(gid)] = 'W' + pl.id; add({ id: 'W' + pl.id, name: pl.fullName, country: pl.countryCode }); } });
       } catch (e) { /* no champions shown */ }
       W = { source: 'live', tour: 'wta', generatedAt: new Date().toISOString(), tournaments, live: {}, events: {}, players,
         rankings: { sgl: { asOf, rows: sgl }, dbl: { asOf, rows: dbl }, sgl_race: { asOf, rows: race }, dbl_race: { asOf, rows: teamRace } },
@@ -825,6 +855,221 @@
     return wtaEvent({ ...t, year }, j).list.filter((x) => x.state === 'finished' || x.state === 'live');
   }
 
+  // ---------------------------------------------------------------- predictions, team events and exhibitions
+  // A free GitHub job (cloud/, every few hours) rates every player from five seasons of results, predicts the fields and
+  // reads the team events and exhibitions. The phone picks up its answers here; no computer is involved. While one of
+  // those events is on, the phone also reads its Wikipedia page itself, so scores don't wait for the next run.
+  const PR = window.BaselinePredict || null, EV = window.BaselineEvents || null;
+  const MODEL_URL = window.BASELINE_MODEL_URL || 'https://raw.githubusercontent.com/jdonnelly84/baseline/model/';
+  let MODEL = null, EXTRA = [], extraAt = 0, H2H = null, h2hBusy = false;
+  const today10 = () => nowRef().toISOString().slice(0, 10);
+  const addDays = (iso, n) => new Date(dateFrom(iso).getTime() + n * 864e5).toISOString().slice(0, 10);
+  const nearNow = (t, before = 2, after = 1) => { const d = today10(); return !!t.start && t.start <= addDays(d, before) && t.end >= addDays(d, -after); };
+  const modelFor = (tour) => (MODEL && Date.now() - new Date(MODEL.at) < 21 * 864e5 && MODEL[tour]) || null;
+  const X = (id) => (D && D.extra && D.extra[id]) || null;
+
+  const nameIdx = new WeakMap(); // name → id, once per data set
+  function idFor(name, data) {
+    if (!data || !name) return null; let m = nameIdx.get(data);
+    if (!m) { m = new Map(); const add = (p) => { if (p && p.id && p.name && !p.name.includes('.')) for (const k of nameKeys(p.name)) if (!m.has(k)) m.set(k, p.id); }; Object.values(data.players || {}).forEach(add); Object.values(data.rankings || {}).forEach((R) => ((R && R.rows) || []).forEach((r) => r.players.forEach(add))); nameIdx.set(data, m); }
+    for (const k of nameKeys(name)) if (m.has(k)) return m.get(k); return null;
+  }
+  // Wikipedia names → the app's players, so tapping one opens them and followed players are starred
+  function known(p, tours) {
+    if (!p || p.id || !p.name) return p; const both = tours.length > 1; const order = both ? [DA, DW] : tours[0] === 'wta' ? [DW] : [DA];
+    for (const d of order) { const id = idFor(p.name, d); if (id) return { ...p, id, country: p.country || (d.players[id] || {}).country || null, name: (d.players[id] || {}).name || p.name }; } return p;
+  }
+  const knownTeam = (tm, tours) => (tm ? { ...tm, players: (tm.players || []).map((p) => known(p, tours)) } : tm);
+
+  // Put the extra events into a tour's calendar, or attach them to the entry it already has (United Cup, Laver Cup)
+  function mergeExtra(data) {
+    if (!data || !data.tournaments) return data; const tour = data.tour === 'wta' ? 'wta' : 'atp';
+    const base = data.tournaments.filter((t) => !t.extra); const map = {}, undated = [];
+    for (const e of EXTRA) {
+      if (!e.tours.includes(tour)) continue;
+      const own = base.find((t) => (e.match && e.match[tour] === t.id && String(t.start).slice(0, 4) === String(e.start).slice(0, 4)) || (t.type === e.type && ['DCR', 'BJK', 'LVR', 'UC'].includes(t.type) && e.start && t.start <= e.end && e.start <= t.end));
+      if (own) { map[own.id] = e; continue; }
+      const t = { id: e.id, extra: true, type: e.type, typeLabel: '', name: e.name, city: e.city || e.name, location: e.location || '', start: e.start || null, end: e.end || e.start || null, dates: e.when || '', when: e.when || '', surface: e.surface || '', inOut: e.inOut || '', sgl: null, dbl: null, prize: e.prize || '', flag: e.flag || null, site: e.site || (e.page ? 'https://en.wikipedia.org/wiki/' + encodeURIComponent(e.page.replace(/ /g, '_')) : null) };
+      map[e.id] = e; if (e.start) base.push(t); else undated.push(t);
+    }
+    // the United Cup order of play comes with the ATP data; the WTA side shows the same one
+    if (tour === 'wta' && DA && DA.events && DA.events['9900'] && base.some((t) => t.id === '2084' && t.start === (DA.tournaments.find((x) => x.id === '9900') || {}).start)) data.events = { ...data.events, 2084: DA.events['9900'] };
+    data.tournaments = base.sort((a, b) => (a.start > b.start) - (a.start < b.start)); data.extra = map; data.undated = undated; return data;
+  }
+  const slim = (d) => { const o = { ...d, tournaments: d.tournaments.filter((t) => !t.extra) }; delete o.extra; delete o.undated; return o; }; // for the saved copy
+  function setExtra(list, at) { if (!list || !list.length) return; EXTRA = list; extraAt = at; mergeExtra(DA); mergeExtra(DW); }
+  let extraBusy = false;
+  async function loadModel() {
+    if (!PR || extraBusy || window.ATP_DATA) return; extraBusy = true;
+    try {
+      const [m, x] = await Promise.all([espnJson(MODEL_URL + 'model.json', 30 * 60e3).catch(() => null), espnJson(MODEL_URL + 'extra.json', 30 * 60e3).catch(() => null)]);
+      if (m && m.v === 1 && (!MODEL || m.at !== MODEL.at)) {
+        MODEL = m; const w = m.wta; const id = (p) => { if (p.id && !/^W/.test(p.id)) p.id = 'W' + p.id; };
+        if (w) { Object.values(w.fields || {}).forEach((f) => [f.players, f.no, f.title].forEach((l) => (l || []).forEach(id))); ((w.season && w.season.rows) || []).forEach(id); }
+      }
+      if (x && x.events && new Date(x.at).getTime() > extraAt) setExtra(x.events, new Date(x.at).getTime());
+      refresh();
+      if (!EV) return;
+      // straight from Wikipedia: the pages of events on now (at most every 5 minutes), or everything if the cloud copy is old
+      const pages = Date.now() - extraAt > 14 * 3600e3 ? EV.titles(new Date()) : [...new Set(EXTRA.filter((e) => e.page && nearNow(e, 1, 1)).map((e) => e.page))];
+      if (!pages.length) return;
+      const got = await espnJson('wiki:' + pages.join('|'), 5 * 60e3, (v) => v, () => EV.fetchPages(pages)); if (!got) return;
+      const fresh = EV.buildAll(got, new Date()); if (!fresh.length) return;
+      const by = new Map(EXTRA.map((e) => [e.id, e])); for (const e of fresh) if (!e.page || got[e.page]) by.set(e.id, { ...e, holder: e.holder || (by.get(e.id) || {}).holder });
+      setExtra([...by.values()], pages.length > 8 ? Date.now() : extraAt); refresh();
+    } catch (e) { /* the app works without it; tries again on the next round */ } finally { extraBusy = false; }
+  }
+
+  // ---- chances
+  const best5 = (t, tour) => !!t && t.type === 'GS' && tour !== 'wta';
+  const fullName = (p) => (p && ((player(p.id) || {}).name || p.name || [p.first, p.last].filter(Boolean).join(' '))) || '';
+  // Side A's chance of winning, using the sets so far. null for doubles or players without enough results.
+  function winChance(m, live = true) {
+    if (!MODEL || !m || !m.a || !m.b || (m.a.players || []).length !== 1 || (m.b.players || []).length !== 1) return null;
+    const a = fullName(m.a.players[0]), b = fullName(m.b.players[0]); if (!a || !b) return null; const t = tById(m.tid);
+    for (const tour of ['atp', 'wta']) {
+      const M = modelFor(tour); if (!M || !PR.rating(M, a) || !PR.rating(M, b)) continue; const five = best5(t, tour);
+      let p = PR.chance(M, a, b, t && t.surface, five); const w = live && isOn(m) ? setsWon(m.a.sets, m.b.sets) : [0, 0]; if (w[0] + w[1]) p = PR.fromSets(p, w[0], w[1], five ? 3 : 2);
+      return { p: Math.min(0.99, Math.max(0.01, p)), tour, a, b, pre: PR.chance(M, a, b, t && t.surface, five) };
+    }
+    return null;
+  }
+  const pct = (p) => Math.round(100 * p) + '%';
+  const chanceBar = (m) => { const c = winChance(m); if (!c) return ''; const x = Math.round(100 * c.p); return `<div class="odds" aria-label="Win chance ${x}% to ${100 - x}%"><b class="num ${x >= 50 ? 'hi' : ''}">${x}%</b><span class="oddsbar"><i style="width:${x}%"></i></span><b class="num ${x < 50 ? 'hi' : ''}">${100 - x}%</b></div>`; };
+  const oddsCache = new Map();
+  function oddsFor(t, draw) { // chances for a whole draw, kept until a result changes it
+    const M = modelFor(D.tour === 'wta' ? 'wta' : 'atp'); if (!M || !draw || !PR) return null;
+    const sig = (D.tour || 'atp') + t.id + MODEL.at + draw.rounds.map((r) => r.matches.map((m) => (m.winner ?? '-') + ((m.a && m.a.players[0] && m.a.players[0].id) || '') + ((m.b && m.b.players[0] && m.b.players[0].id) || '')).join('')).join('|');
+    if (!oddsCache.has(sig)) { if (oddsCache.size > 12) oddsCache.clear(); oddsCache.set(sig, PR.drawOdds(M, draw, t.surface, best5(t, D.tour), fullName)); } return oddsCache.get(sig);
+  }
+  const barList = (rows, note) => { const top = Math.max(...rows.map((r) => r.v), 1); return `<div class="list ladder title">${rows.map((r, i) => `<button class="lad" ${r.id ? `data-player="${esc(r.id)}"` : 'disabled'}><span class="n num">${i + 1}</span><span class="nm">${flag(r.c)} ${esc(r.n)}</span><span class="bar"><i style="width:${Math.max(2, Math.round((100 * r.v) / top))}%"></i></span><span class="pts num">${r.v >= 10 ? Math.round(r.v) : r.v < 0.1 ? '<0.1' : r.v.toFixed(1)}%</span></button>`).join('')}</div>${note ? `<p class="note" style="margin:0">${note}</p>` : ''}`; };
+  function titleChances(t) { // from the real draw once it's out, before that from the predicted field
+    const ev = D.events[t.id]; const o = ev && ev.draws ? oddsFor(t, ev.draws) : null;
+    if (o) { const last = ev.draws.rounds.length - 1; const rows = [...o].map(([id, r]) => ({ id: D.players[id] ? id : null, n: (D.players[id] || {}).name || id, c: (D.players[id] || {}).country, v: 100 * r[last] })).filter((r) => r.v > 0.05).sort((a, b) => b.v - a.v).slice(0, 6); if (rows.length > 1) return `<section class="stack"><div class="section-h"><h2>Title chances</h2><span class="meta">from the draw</span></div>${barList(rows)}</section>`; return ''; }
+    const F = fieldFor(t); if (!F || !F.title.length) return '';
+    return `<section class="stack"><div class="section-h"><h2>Favourites to win</h2><span class="meta">${F.wiki ? 'confirmed + predicted field' : 'predicted field'}</span></div>${barList(F.title.slice(0, 6).map((p) => ({ id: p.id, n: p.n || pname(player(p.id) || p), c: p.c || (player(p.id) || {}).country, v: p.p })))}</section>`;
+  }
+  function fieldFor(t) { const M = modelFor(D.tour === 'wta' ? 'wta' : 'atp'); const F = M && M.fields[t.id]; return F && F.start === t.start ? F : null; }
+  const surfWord = (t) => (t.surface || 'this surface').toLowerCase();
+  const WHY = { seed: () => 'On the entry list', entry: () => 'On the entry list', wild: () => 'Wildcard', out: () => 'Withdrawn', uc: () => 'Playing the United Cup', unlisted: () => 'Not on the entry list', champ: () => '<span class="crown">Defending champion</span>', final: () => 'Runner-up last year', last: () => 'Played here last year', prev: () => 'Played here two years ago', home: () => 'Home tournament', surf: (t) => `Strong on ${surfWord(t)}`, nosurf: (t) => `Weaker on ${surfWord(t)}`, idle: () => 'Hasn’t played lately', hurt: () => 'Recently pulled out of an event', must: () => 'Big event, ranked high enough' };
+  const whyText = (w, t) => (w || []).map((k) => (/^else:/.test(k) ? 'Played ' + esc(k.slice(5)) + ' that week last year' : /^out:/.test(k) ? 'Out: ' + esc(k.slice(4)) : WHY[k] ? WHY[k](t) : '')).filter(Boolean);
+  function modelFieldView(t, F) {
+    const row = (p) => { const pl = player(p.id) || { id: p.id, name: p.n, country: p.c }; const w = whyText(p.w, t); const sure = p.p >= 96; const cls = sure ? 'in' : p.p >= 60 ? 'likely' : 'possible'; return `<button class="rk-row ${isFav(p.id) ? 'fav' : ''}" ${p.id ? `data-player="${esc(p.id)}"` : 'disabled'}><span class="n num">${p.r || '–'}</span><span class="p">${avatar(pl)}<span style="min-width:0"><div class="pn">${flag(pl.country)} ${esc(pname(pl))}</div><div class="pm wrap">${w.slice(0, 2).join(' · ') || 'Ranking'}</div></span></span><span class="status-chip ${cls} num">${sure ? 'In' : p.p < 1 ? '0%' : p.p + '%'}</span></button>`; };
+    const sure = F.players.filter((p) => p.p >= 96).sort((a, b) => (a.r || 999) - (b.r || 999)), rest = F.players.filter((p) => p.p < 96); const favs = [...F.players, ...F.no].filter((p) => isFav(p.id)); const no = F.no.filter((p) => p.p < 50);
+    return `${titleChances(t)}
+      ${favs.length ? `<div class="facts">${favs.map((p) => `<div><span class="eyebrow">${esc(pname(player(p.id) || p).split(' ').pop())}</span><b>${p.p >= 96 ? 'Playing' : p.p <= 4 ? 'Not expected' : p.p + '% likely'}</b></div>`).join('')}</div>` : ''}
+      ${sure.length ? `<div class="section-h"><h2>Confirmed</h2><span class="meta">${sure.length} players</span></div><div class="list">${sure.map(row).join('')}</div>` : ''}
+      ${rest.length ? `<div class="section-h"><h2>${sure.length ? 'Also likely' : 'Predicted field'}</h2><span class="meta">chance of playing</span></div><div class="list">${rest.map(row).join('')}</div>` : ''}
+      ${no.length ? `<div class="section-h"><h2>Top names not expected</h2></div><div class="list">${no.map(row).join('')}</div>` : ''}
+      <p class="note" style="margin:0">Worked out from rankings against the usual cut-off (about No. ${F.cut}), who played the last two editions, home players, surface, what else is on that week and who has been out${F.wiki ? ', plus announced entries, wildcards and withdrawals' : ''}. Updated ${esc(ago(MODEL.at))}.</p>`;
+  }
+  function seasonView() { // chances of making the year-end finals and finishing No. 1
+    const w = D.tour === 'wta'; const M = modelFor(w ? 'wta' : 'atp'); const Z = M && M.season; if (!Z || !Z.rows.length) return '';
+    return `<p class="note" style="margin:0">Each remaining ${Z.year} tournament is played out hundreds of times using the ratings and predicted fields. These are the chances of finishing in the top 8 and reaching the ${w ? 'WTA Finals' : 'ATP Finals'}, and of ending the year No. 1.</p>
+      <div class="list rk fc">${Z.rows.map((p, i) => { const pl = player(p.id) || { id: p.id, name: p.n, country: p.c }; return `${i === 8 ? '<div class="cutline">Qualifying line</div>' : ''}<button class="rk-row ${isFav(p.id) ? 'fav' : ''}" ${p.id ? `data-player="${esc(p.id)}"` : 'disabled'}><span class="n num">${i + 1}</span><span class="p">${avatar(pl)}<span style="min-width:0"><div class="pn">${flag(pl.country)} ${esc(pname(pl))}</div><div class="pm">${p.one ? `No. 1: ${p.one}% · ` : ''}about ${fmtNum(p.pts)} pts</div></span></span><span class="status-chip ${p.f >= 60 ? 'in' : p.f >= 25 ? 'likely' : 'possible'} num">${p.f}%</span></button>`; }).join('')}</div>`;
+  }
+
+  // ---- team events and exhibitions
+  const cname = (c) => (EV ? EV.countryName(c) : c) || '';
+  const sideName = (t, k) => (t[k] ? `${flag(t[k])} ${esc(cname(t[k]))}` : esc(t['t' + k] || 'TBD'));
+  const teamCell = (c) => (c.c ? `${flag(c.c)} ${esc(cname(c.c))}` : `<span class="muted">${esc(c.t || 'TBD')}</span>`);
+  const dayName = (iso) => dateFrom(iso).toLocaleDateString('en-NZ', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
+  const extraEnd = (m) => m.winner != null;
+  // One event's singles and doubles as match cards: played or still to come
+  const xCache = new WeakMap();
+  function extraMatches(t) {
+    const e = X(t.id); if (!e) return []; const c = xCache.get(e); if (c && c.tid === t.id && c.a === DA && c.w === DW) return c.out; const out = []; const add = (m, round, date, utc) => out.push({ tid: t.id, id: 'x' + out.length, round, court: '', status: m.winner != null ? 'finished' : 'scheduled', doubles: (m.a.players || []).length > 1, a: knownTeam(m.a, e.tours), b: knownTeam(m.b, e.tours), winner: m.winner, date: date ? dayName(date) : '', iso: date || '', utc: utc || null, extra: true });
+    if (e.draw) for (const r of e.draw.rounds) { let n = 0; for (const m of r.matches) { const bye = [m.a, m.b].some((s) => s.players[0] && s.players[0].name === 'Bye'); if (bye || (!m.a.players.length && !m.b.players.length)) continue; const first = e.times && m.date && e.times[m.date]; add(m, r.name, m.date, first ? new Date(new Date(first).getTime() + n * 90 * 60e3).toISOString() : null); n++; } }
+    if (e.draw && e.draw.third) add(e.draw.third, 'Third place', e.draw.rounds.length ? e.draw.rounds[e.draw.rounds.length - 1].matches[0].date : null);
+    for (const m of e.matches || []) add(m, m.round, m.date);
+    for (const k of e.ties || []) for (const r of k.rubbers || []) if (!r.np && r.known !== false) add(r, `${k.a ? cname(k.a) : k.ta} v ${k.b ? cname(k.b) : k.tb}`, k.start);
+    xCache.set(e, { tid: t.id, a: DA, w: DW, out }); return out;
+  }
+  const schedDays = (tid) => new Set(((D.events[tid] || {}).schedule || []).map((d) => d.date));
+  const extraSched = (m) => { const side = (s) => (s.players.length ? s.players.map((p) => `${flag(p.country)}<span class="nm ${p.id ? 'clickable' : ''}" data-player="${esc(p.id || '')}">${esc(pname(p))}</span>`).join('<span class="muted">/</span>') : '<span class="nm muted">TBD</span>'); const fav = teamHasFav(m.a) || teamHasFav(m.b); return `<div class="sched ${fav ? 'fav' : ''}" ${matchKey(m)}><div class="time num">${m.utc ? `${fmtTime(m.utc)}<small>${esc(fmtWeekday(m.utc))}</small>` : `<span style="font-size:13px">${esc(m.iso ? fmtDay(m.iso) : 'TBC')}</span><small>Time TBC</small>`}</div><div class="vs"><div class="line">${side(m.a)}</div><div class="line">${side(m.b)}</div>${chanceBar(m)}<div class="res">${esc(tById(m.tid) ? evName(tById(m.tid)) + ' · ' : '')}${esc(m.round)}</div></div></div>`; };
+  function tieCard(t, k, i) {
+    const open = S.openTie === t.id + ':' + i; const w = k.winner; const live = w == null && k.start && k.start <= today10() && (k.sa || k.sb);
+    const row = (key, s, won) => `<div class="team ${won ? 'won' : w != null ? 'lost' : ''}"><div class="who"><div class="pname">${sideName(k, key)}${k.home === (key === 'a' ? 0 : 1) ? ' <span class="seed">home</span>' : ''}</div></div><div class="sets"><span>${s ?? ''}</span></div></div>`;
+    const rub = open ? (k.rubbers || []).map((r) => { const nm = (s) => { const s2 = knownTeam(s, X(t.id).tours); return s2.players.map((p) => `<span class="${p.id ? 'clickable' : ''}" data-player="${esc(p.id || '')}">${esc(r.doubles ? shortName(p) : pname(p))}</span>`).join(' / ') || 'TBD'; }; const c = r.winner == null && !r.np ? winChance({ tid: t.id, a: knownTeam(r.a, X(t.id).tours), b: knownTeam(r.b, X(t.id).tours) }) : null; return `<div class="rubber"><div class="${r.winner === 0 ? 'w' : ''}">${nm(r.a)}</div><div class="sc num">${r.np ? 'not played' : r.a.sets.length ? r.a.sets.map((s, j) => `${s.g}–${r.b.sets[j].g}${s.tb != null || r.b.sets[j].tb != null ? `<sup>${s.tb ?? r.b.sets[j].tb}</sup>` : ''}`).join(' ') : c ? `${pct(c.p)} – ${pct(1 - c.p)}` : 'v'}</div><div class="${r.winner === 1 ? 'w' : ''}">${nm(r.b)}</div></div>`; }).join('') : '';
+    const has = (k.rubbers || []).length > 0;
+    return `<article class="match tie ${has ? 'clickable' : ''}" ${has ? `data-tie="${esc(t.id + ':' + i)}"` : ''}><div class="m-head"><div class="l"><span class="t">${esc([k.stage, k.start ? dayName(k.start) + (k.end && k.end !== k.start ? '–' + fmtDay(k.end) : '') : ''].filter(Boolean).join(' · '))}</span></div><div class="r">${w != null ? '<span class="pill done">Final</span>' : live ? '<span class="pill live">Under way</span>' : ''}</div></div>${row('a', k.sa, w === 0)}${row('b', k.sb, w === 1)}${k.venue || k.surface ? `<div class="m-foot"><span class="msg">${esc([k.venue, k.surface && k.surface + (k.inOut === 'Indoor' ? ' (i)' : '')].filter(Boolean).join(' · '))}</span></div>` : ''}${rub}${has ? `<div class="more">${open ? 'Hide matches' : `Show ${k.rubbers.length} matches`}</div>` : ''}</article>`;
+  }
+  function extraSubs(t, e) {
+    const live = (D.live[t.id] && D.live[t.id].matches.length) || 0; const sched = D.events[t.id] && (D.events[t.id].schedule || []).length; const st = tournamentState(t);
+    return [...(live ? [['live', 'Live']] : []), ...(st === 'upcoming' ? [['about', 'Overview']] : []), ...(sched ? [['schedule', 'Schedule']] : []), ...((e.ties || []).length ? [['ties', 'Ties']] : []), ...(extraMatches(t).length && !(e.ties || []).length ? [['xmatches', 'Matches']] : []), ...((e.groups || []).length || e.bracket ? [['table', (e.groups || []).length ? 'Groups' : 'Bracket']] : []), ...((e.squads || []).length || e.field ? [['squads', e.field ? 'Players' : 'Teams']] : []), ...(st === 'upcoming' ? [] : [['about', 'Overview']])];
+  }
+  function extraBody(t, e, sub) {
+    const src = e.source ? `<p class="note" style="text-align:center">From ${esc(e.source)}. Scores there usually follow a match by an hour or so.</p>` : '';
+    if (sub === 'ties') {
+      const stages = [...new Set(e.ties.map((k) => k.stage).filter(Boolean))]; const isG = (s) => /^Group/.test(s); const opts = [...(stages.length > 1 ? ['All'] : []), ...(stages.some(isG) ? ['Groups'] : []), ...stages.filter((s) => !isG(s))]; const cur = opts.includes(S.tieStage) ? S.tieStage : 'All'; const d = today10();
+      const list = e.ties.map((k, i) => [k, i]).filter(([k]) => cur === 'All' || (cur === 'Groups' ? isG(k.stage) : k.stage === cur)); const on = list.filter(([k]) => k.winner == null && k.start && k.start <= d && (k.end || k.start) >= addDays(d, -1)), done = list.filter(([k]) => k.winner != null).reverse(), next = list.filter((x) => !on.includes(x) && !done.includes(x)).sort((a, b) => ((a[0].start || '') > (b[0].start || '')) - ((a[0].start || '') < (b[0].start || '')));
+      const sec = (h, l) => (l.length ? `<div class="section-h"><h2>${h}</h2></div>${l.map(([k, i]) => tieCard(t, k, i)).join('')}` : '');
+      return `${opts.length > 1 ? `<div class="chips">${opts.map((s) => `<button class="chip ${s === cur ? 'on' : ''}" data-tiestage="${esc(s)}">${esc(s)}</button>`).join('')}</div>` : ''}${sec('Today', on)}${sec('Coming up', next)}${sec('Results', done)}${src}`;
+    }
+    if (sub === 'xmatches') { const ms = extraMatches(t); const by = new Map(); ms.forEach((m) => { if (!by.has(m.round)) by.set(m.round, []); by.get(m.round).push(m); }); return `${e.points ? `<div class="versus"><div><b>${e.points.sa}</b><span>${esc(e.points.a)}</span></div><i>v</i><div><b>${e.points.sb}</b><span>${esc(e.points.b)}</span></div></div>` : ''}${[...by].reverse().map(([r, l]) => `<div class="section-h"><h2>${esc(r)}</h2><span class="meta">${esc(l[0].date)}</span></div>${l.map((m) => (extraEnd(m) ? matchCard(m, { showEvent: false }) : extraSched(m))).join('')}`).join('')}${src}`; }
+    if (sub === 'table') return `${(e.groups || []).map((g) => `<div class="section-h"><h2>${esc(g.name)}</h2><span class="meta">ties · matches</span></div><div class="list grp">${g.rows.map((r, i) => `<div class="rk-row"><span class="n">${r.w + r.l ? i + 1 : '–'}</span><span class="p"><span class="pn">${flag(r.country)} ${esc(cname(r.country))}</span></span><span class="pts num">${r.w}-${r.l}<small class="muted">${r.mw}-${r.ml}</small></span></div>`).join('')}</div>`).join('')}
+      ${(e.bracket || []).map((r) => `<div class="section-h"><h2>${esc(r.name)}</h2></div><div class="draw-round">${r.matches.map((m) => `<div class="dmatch">${[['a', 0], ['b', 1]].map(([k, i]) => `<div class="team ${m.winner === i ? 'won' : m.winner != null ? 'lost' : ''}"><div class="who"><div class="pname">${teamCell(m[k])}</div></div><div class="sets"><span>${m[k].n ?? ''}</span></div></div>`).join('')}</div>`).join('')}</div>`).join('')}${src}`;
+    if (sub === 'squads') {
+      const person = (p) => { const q = known(p, e.tours); return `<button class="sq ${isFav(q.id) ? 'fav' : ''}" ${q.id ? `data-player="${esc(q.id)}"` : 'disabled'}>${avatar(q, 'sm')}<span>${flag(q.country)} ${esc(pname(q))}</span>${(player(q.id) || {}).rank ? `<small class="num">No. ${player(q.id).rank}</small>` : ''}</button>`; };
+      if (e.field) return `<p class="note" style="margin:0">${esc(e.note || '')}</p><div class="list squad">${e.field.map(([name, country]) => person({ name, country })).join('')}</div>`;
+      return e.squads.map((s) => `<div class="section-h"><h2>${s.country ? flag(s.country) + ' ' + esc(cname(s.country)) : esc(s.label)}</h2></div><div class="list squad">${(s.people || s.players.map((name) => ({ name, country: s.country }))).map(person).join('')}</div>`).join('') + src;
+    }
+    const st = tournamentState(t); const days = t.start ? Math.round((dateFrom(t.start) - dateFrom(today10())) / 864e5) : null; const ch = e.champion, ho = e.holder; const nm = (c) => (c.country && !c.name ? `${flag(c.country)} ${esc(cname(c.country))}` : c.label ? esc(c.label) : `${flag(c.country)} ${esc(c.name)}`);
+    const hist = (e.history || []).slice(0, 12);
+    return `${ch ? `<div class="list fav-card champ"><div><b>${nm(ch)}</b><div class="st">${esc([ch.beat && 'Beat ' + ch.beat, ch.score].filter(Boolean).join(' '))}</div></div><span class="crown">Champion${ch.name ? '' : 's'}</span></div>` : ''}
+      <div class="facts"><div><span class="eyebrow">Dates</span><b>${esc(t.start ? fmtRange(t) : e.when || 'To be announced')}</b></div>
+        <div><span class="eyebrow">${st === 'past' ? 'Status' : 'Starts'}</span><b>${st === 'past' ? 'Finished' : days == null ? 'TBC' : days > 0 ? `in ${days} day${days === 1 ? '' : 's'}` : days === 0 ? 'Today' : 'Started'}</b></div>
+        ${t.surface ? `<div><span class="eyebrow">Surface</span><b>${esc([t.surface, t.inOut].filter(Boolean).join(' · '))}</b></div>` : ''}${e.prize || t.prize ? `<div><span class="eyebrow">Prize money</span><b class="num">${esc(e.prize || t.prize)}</b></div>` : ''}
+        <div><span class="eyebrow">Where</span><b>${flag(t.flag)} ${esc(t.location || t.city)}</b></div>${e.watch ? `<div><span class="eyebrow">Watch on</span><b>${esc(e.watch)}</b></div>` : ''}${ho && !ch ? `<div><span class="eyebrow">${ho.year} winner</span><b>${nm(ho)}</b></div>` : ''}</div>
+      ${e.format ? `<p class="note" style="margin:0">${esc(e.format)}</p>` : ''}${e.note && !e.field ? `<p class="note" style="margin:0">${esc(e.note)}</p>` : ''}
+      ${hist.length ? `<div class="section-h"><h2>Past winners</h2></div><div class="list">${hist.map((h) => `<div class="hist"><span class="num">${h.year}</span><div><b>${flag(h.champion[0][1])} ${esc(h.champion[0][0])}</b><small>${esc([h.label, h.runnerUp && 'beat ' + h.runnerUp[0][0], h.score].filter(Boolean).join(' · '))}</small></div></div>`).join('')}</div>` : ''}
+      ${t.site ? `<a class="btn ghost" href="${esc(t.site)}" target="_blank" rel="noopener">${ICON.ext} ${/wikipedia/.test(t.site) ? 'More on Wikipedia' : 'Tournament website'}</a>` : ''}`;
+  }
+
+  // ---- what's next: the coming fortnight, so the Scores screen is useful between tournaments
+  function comingUp() {
+    const d = today10(); const list = D.tournaments.filter((t) => t.start > d && t.start <= addDays(d, 24) && !nearNow(t, 0, 0) && !(t.type === '125')).slice(0, 7); if (!list.length) return '';
+    return `<section class="stack"><div class="section-h"><h2>Coming up</h2><button class="meta" data-tab="calendar">Full calendar</button></div><div class="list">${list.map((t) => { const F = fieldFor(t), e = X(t.id); const days = Math.round((dateFrom(t.start) - dateFrom(d)) / 864e5); const top = F && F.title[0]; const extra = top ? `Favourite: ${esc(top.n || shortName(player(top.id) || top))} ${Math.round(top.p)}%` : e && e.holder ? `Holder: ${esc(e.holder.name || e.holder.label || cname(e.holder.country))}` : e ? esc((e.format || '').split('. ')[0]) : ''; return `<button class="cal-row" data-open="${esc(t.id)}"><span class="d"><b>${dateFrom(t.start).getUTCDate()}</b><small>${fmtDay(t.start, { month: 'short' })}</small></span><span class="mid"><span class="t">${esc(evName(t))}</span><span class="s">${flag(t.flag)}<span>${days === 1 ? 'Tomorrow' : 'In ' + days + ' days'}</span>${t.surface ? `<span class="surf ${esc(t.surface)}">${esc(t.surface)}</span>` : ''}</span>${extra ? `<span class="s" style="color:var(--accent);font-weight:700">${extra}</span>` : ''}</span><span class="cat ${catClass(t.type)}">${catLabel(t.type)}</span></button>`; }).join('')}</div></section>`;
+  }
+
+  // ---- match panel: tap any match for the win chance, past meetings and form
+  const MX = new Map();
+  function matchKey(m) { if (!m.a || !m.b || !(m.a.players || []).length || !(m.b.players || []).length) return ''; const k = 'm:' + (D.tour || 'atp') + ':' + m.tid + ':' + [m.a, m.b].map((s) => s.players.map((p) => p.id || p.name || p.last).join('+')).join('-'); if (MX.size > 400) MX.clear(); MX.set(k, m); return `data-match="${esc(k)}"`; }
+  function loadH2H() { if (H2H || h2hBusy || !PR) return; h2hBusy = true; espnJson(MODEL_URL + 'h2h.json', 12 * 3600e3).then((j) => { H2H = j; }).catch(() => { H2H = { failed: true }; setTimeout(() => { H2H = null; }, 60e3); }).finally(() => { h2hBusy = false; if (S.sheet && S.sheet.match) renderSheet({ soft: true }); }); }
+  function currentMatch(k) { // the newest copy of the match, so the panel follows the score
+    const m = MX.get(k); if (!m) return null; const L = D.live[m.tid]; const x = L && L.matches.find((q) => q.id === m.id); return x ? fromLive(x, m.tid) : m;
+  }
+  const formDots = (s) => `<span class="form">${s.slice(-10).split('').map((c) => `<i class="${c === '1' ? 'w' : 'l'}">${c === '1' ? 'W' : 'L'}</i>`).join('')}</span>`;
+  const surfRank = new Map();
+  function surfaceRanks(tour, name) { // where a player stands in Baseline's own ratings: overall, hard, clay, grass
+    const M = modelFor(tour); if (!M) return null; const k = tour + MODEL.at; if (!surfRank.has(k)) { surfRank.clear(); const recent = addDays(today10(), -300); const rs = Object.entries(M.ratings).filter(([, r]) => r[6] >= recent); surfRank.set(k, [0, 1, 2, 3].map((i) => new Map(rs.slice().sort((a, b) => b[1][i] - a[1][i]).map(([n], j) => [n, j + 1])))); }
+    const r = PR.rating(M, name); return r ? { r, ranks: surfRank.get(k).map((m) => m.get(PR.key(name)) || null) } : null;
+  }
+  function matchSheet(k) {
+    const m = currentMatch(k); if (!m) return { title: 'Match', html: '<div class="empty">This match is no longer listed.</div>' }; const t = tById(m.tid); loadH2H();
+    const c = winChance(m), one = (s) => s.players.length === 1; const A = m.a.players[0], B = m.b.players[0]; const a = fullName(A), b = fullName(B); let html = '';
+    html += matchCard(m, { showEvent: true, plain: true });
+    if (c && m.winner == null) html += `<section class="stack"><div class="section-h"><h2>Win chance</h2><span class="meta">${isOn(m) && Math.abs(c.p - c.pre) > 0.005 ? `was ${pct(c.pre)} before the match` : t && t.surface ? 'on ' + esc(surfWord(t)) : ''}</span></div><div class="bigodds"><div><b class="num">${pct(c.p)}</b><span>${esc(shortName(A))}</span></div><span class="oddsbar"><i style="width:${Math.round(100 * c.p)}%"></i></span><div><b class="num">${pct(1 - c.p)}</b><span>${esc(shortName(B))}</span></div></div></section>`;
+    else if (c && m.winner != null) { const w = m.winner === 0 ? c.pre : 1 - c.pre; html += `<p class="note" style="margin:0">Before the match, Baseline gave ${esc(m.winner === 0 ? a : b)} a ${pct(w)} chance${w < 0.35 ? ': an upset' : ''}.</p>`; }
+    if (one(m.a) && one(m.b)) {
+      const T = (c && c.tour) || (D.tour === 'wta' ? 'wta' : 'atp'); const ra = surfaceRanks(T, a), rb = surfaceRanks(T, b);
+      if (H2H && H2H[T]) { const ms = PR.meetings(H2H[T], a, b) || []; const wa = ms.filter((x) => x.won === 0 && x.note !== 'wo').length, wb = ms.filter((x) => x.won === 1 && x.note !== 'wo').length;
+        html += `<section class="stack"><div class="section-h"><h2>Past meetings</h2><span class="meta">since 2022</span></div>${ms.length ? `<div class="versus"><div><b>${wa}</b><span>${esc(shortName(A))}</span></div><i>v</i><div><b>${wb}</b><span>${esc(shortName(B))}</span></div></div><div class="list">${ms.slice(0, 8).map((x) => `<div class="hist"><span class="num">${x.date.slice(0, 4)}</span><div><b>${esc(shortName(x.won === 0 ? A : B))} won ${esc(x.note === 'wo' ? 'by walkover' : x.score)}${x.note === 'ret' ? ' (ret.)' : ''}</b><small>${esc([x.event, x.round, x.surface].filter(Boolean).join(' · '))}</small></div></div>`).join('')}</div>` : '<div class="empty">No tour-level meetings since 2022.</div>'}</section>`; }
+      else if (!H2H) html += '<section class="stack"><div class="section-h"><h2>Past meetings</h2></div><div class="empty">Loading…</div></section>';
+      if (ra && rb) { const row = (l, x, y) => `<div class="cmp"><b class="num ${x && y && x < y ? 'hi' : ''}">${x ? 'No. ' + x : '–'}</b><span>${l}</span><b class="num ${x && y && y < x ? 'hi' : ''}">${y ? 'No. ' + y : '–'}</b></div>`;
+        html += `<section class="stack"><div class="section-h"><h2>Form and strength</h2></div><div class="list cmpbox"><div class="cmp"><b>${esc(shortName(A))}</b><span></span><b>${esc(shortName(B))}</b></div>${row('World ranking', (player(A.id) || {}).rank, (player(B.id) || {}).rank)}${row('Current strength', ra.ranks[0], rb.ranks[0])}${row('On hard', ra.ranks[1], rb.ranks[1])}${row('On clay', ra.ranks[2], rb.ranks[2])}${row('On grass', ra.ranks[3], rb.ranks[3])}</div><div class="forms"><div>${formDots(ra.r[5])}</div><div>${formDots(rb.r[5])}</div></div><p class="note" style="margin:0">Last 10 tour matches, newest on the right. Strength is Baseline’s own rating from results since 2022.</p></section>`; }
+      const acc = c && modelFor(c.tour).acc; if (acc && acc.n) html += `<p class="note" style="text-align:center">Over the past year Baseline’s favourite won ${Math.round((100 * acc.ok) / acc.n)}% of ${fmtNum(acc.n)} matches.</p>`;
+    }
+    return { title: `${a} v ${b}`, html };
+  }
+  // For the player panel: strengths by surface, form and the season ahead
+  function strengthBlock(id, p) {
+    const tour = /^W\d/.test(id) ? 'wta' : 'atp'; const s = PR && p.name ? surfaceRanks(tour, p.name) : null; if (!s) return ''; const Z = modelFor(tour).season; const z = Z && Z.rows.find((r) => r.id === id); const name = ['Overall', 'Hard', 'Clay', 'Grass'];
+    const F = modelFor(tour).fields; const next = D.tournaments.filter((t) => F[t.id] && F[t.id].start === t.start && t.start > today10() && t.start <= addDays(today10(), 60)).map((t) => ({ t, p: (F[t.id].players.find((x) => x.id === id) || F[t.id].no.find((x) => x.id === id)) })).filter((x) => x.p && (x.p.p >= 25 || (x.p.w || []).some((w) => /^out/.test(w)))).slice(0, 5);
+    return `<section class="stack"><div class="section-h"><h2>Form and strength</h2><span class="meta">Baseline rating</span></div><div class="facts rkfacts">${name.map((n, i) => `<div><span class="eyebrow">${n}</span><b class="num">${s.ranks[i] ? 'No. ' + s.ranks[i] : '–'}</b></div>`).join('')}${z ? `<div><span class="eyebrow">${tour === 'wta' ? 'WTA' : 'ATP'} Finals ${Z.year}</span><b class="num">${z.f}%</b></div><div><span class="eyebrow">Year-end No. 1</span><b class="num">${z.one}%</b></div>` : ''}</div><div class="forms one"><div>${formDots(s.r[5])}</div></div></section>
+      ${next.length ? `<section class="stack"><div class="section-h"><h2>Next events</h2><span class="meta">chance of playing</span></div><div class="list">${next.map(({ t, p: q }) => `<button class="hist" data-open="${esc(t.id)}"><span class="num">${fmtDay(t.start)}</span><div><b>${esc(t.city)}</b><small>${whyText(q.w, t).slice(0, 2).join(' · ') || catLabel(t.type)}</small></div><span class="status-chip ${q.p >= 96 ? 'in' : q.p >= 60 ? 'likely' : 'possible'} num">${q.p >= 96 ? 'In' : q.p < 1 ? 'Out' : q.p + '%'}</span></button>`).join('')}</div></section>` : ''}`;
+  }
+
   // ---------------------------------------------------------------- draw path
   // For a player in a knockout draw, list who they could meet in each later round.
   function drawIndex(draw) {
@@ -836,7 +1081,7 @@
     return { out, alive };
   }
   function findSlot(draw, pid) {
-    const r0 = draw.rounds[0];
+    const r0 = draw.rounds[0]; if (!r0) return -1; // a draw page with nothing on it yet
     for (let i = 0; i < r0.matches.length; i++) {
       const m = r0.matches[i];
       if ((m.a?.players || []).some((p) => p.id === pid)) return i;
@@ -845,7 +1090,7 @@
     return -1;
   }
   function entrantsIn(draw, startIdx, count) {
-    const r0 = draw.rounds[0]; const list = [];
+    const r0 = draw.rounds[0]; const list = []; if (!r0) return list;
     for (let i = startIdx; i < startIdx + count && i < r0.matches.length; i++) for (const t of [r0.matches[i].a, r0.matches[i].b]) if (t?.players?.length && t.players[0].id) list.push(t);
     return list;
   }
@@ -936,6 +1181,12 @@
     put('top', head);
     put('screen', body);
     put('nav', TABS.map(([k, l]) => `<button data-tab="${k}" class="${S.tab === k && !S.view ? 'on' : ''}" aria-label="${l}">${ICON[k]}<span>${l}</span>${k === 'following' && S.unread ? `<span class="dot">${S.unread}</span>` : ''}</button>`).join(''));
+    // keep the chosen tab in sight when a row of tabs is wider than the phone
+const tabKey = S.tab + '|' + (S.view ? S.view.id + S.view.sub : S.scoresSub + S.calFilter + S.newsFilter + S.rkList) + S.tour;
+    if (tabKey !== S._tabKey) {
+      S._tabKey = tabKey; // measured at the next frame, once the page has been laid out anyway (measuring here would lay it out twice)
+      requestAnimationFrame(() => setTimeout(() => { const tabs = $('#top .tabs'), on = tabs && tabs.querySelector('.on'); if (on && tabs.scrollWidth > tabs.clientWidth && (on.offsetLeft + on.offsetWidth > tabs.scrollLeft + tabs.clientWidth || on.offsetLeft < tabs.scrollLeft)) tabs.scrollLeft = on.offsetLeft - 24; }, 0));
+    }
     renderSheet({ soft: true });
     if (S._keepScroll) { $('#screen').scrollTop = keep; S._keepScroll = false; }
     if (S._scrollTo) {
@@ -949,12 +1200,12 @@
     if (!D) return '';
     return D.source === 'snapshot'
       ? `<span class="snapbar">Snapshot from ${esc(new Date(D.generatedAt).toLocaleString('en-NZ', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', timeZone: tz() }))}</span>`
-      : `<span class="snapbar live">Live · updated ${esc(ago(D.generatedAt))}${D.espnAt && D.dataAt && Date.now() - new Date(D.dataAt) > 90 * 60e3 ? ' · results via ESPN' : D.dataAt && Date.now() - new Date(D.dataAt) > 45 * 60e3 ? ` · draws &amp; schedule from ${esc(ago(D.dataAt))}` : ''}</span>`;
+      : `<span class="snapbar live">Live · updated ${esc(ago(D.generatedAt))}${feed.espn && D === DA ? ' · scores via ESPN' : ''}${D.espnAt && D.dataAt && Date.now() - new Date(D.dataAt) > 45 * 60e3 ? ' · results via ESPN' : D.dataAt && Date.now() - new Date(D.dataAt) > 45 * 60e3 ? ` · draws &amp; schedule from ${esc(ago(D.dataAt))}` : ''}</span>`;
   }
 
   // ---------------------------------------------------------------- Scores
   function viewScores() {
-    const evs = currentEvents();
+    const evs = currentEvents(); if (!['all', 'fav'].includes(S.scoresSub) && !evs.some((t) => t.id === S.scoresSub)) S.scoresSub = 'all'; // that event has finished
     const lm = liveMatches();
     const on = lm.filter(isOn).sort((a, b) => (teamHasFav(b.a) || teamHasFav(b.b)) - (teamHasFav(a.a) || teamHasFav(a.b)) || (b.status === 'live') - (a.status === 'live'));
     // Recent results: finished live-feed matches plus the latest day of each event's results
@@ -965,6 +1216,10 @@
       const days = [...(ev.results || [])].slice(0, 1).concat((ev.resultsDbl || []).slice(0, 1));
       for (const d of days) for (const m of d.matches) { const k = t.id + m.id; if (seen.has(k)) continue; seen.add(k); recent.push(fromResult(m, t.id, d.date)); }
     }
+    // team events and exhibitions: results from the last couple of days, and what's next
+    const xs = evs.filter((t) => X(t.id)).flatMap((t) => extraMatches(t).filter((m) => !((D.live[t.id] || {}).matches || []).length || m.status !== 'finished')); const since = addDays(today10(), -2);
+    xs.filter((m) => m.status === 'finished' && (!m.iso || m.iso >= since)).reverse().forEach((m) => recent.push(m));
+    const xNext = xs.filter((m) => !schedDays(m.tid).has(m.iso) && m.status !== 'finished' && (!m.iso || m.iso >= addDays(today10(), -1)) && (!m.utc || new Date(m.utc).getTime() > Date.now() - 4 * 3600e3));
     const filt = (arr) => S.scoresSub === 'all' ? arr : S.scoresSub === 'fav' ? arr.filter((m) => teamHasFav(m.a) || teamHasFav(m.b)) : arr.filter((m) => m.tid === S.scoresSub);
     const onF = filt(on), recentF = filt(recent).sort((a, b) => (teamHasFav(b.a) || teamHasFav(b.b)) - (teamHasFav(a.a) || teamHasFav(a.b)));
     const now = nowRef().getTime();
@@ -972,23 +1227,24 @@
     const upF = S.scoresSub === 'all' ? upcoming : S.scoresSub === 'fav' ? upcoming.filter((m) => teamHasFav(m.a) || teamHasFav(m.b)) : upcoming.filter((m) => m.tid === S.scoresSub);
 
     const head = `<div class="top-row"><h1>Scores</h1>${tourSwitch()}</div><div class="sub">${snapNote()}</div>
-      <div class="tabs">${[['all', 'All'], ['fav', 'Following'], ...evs.map((t) => [t.id, t.city])].map(([k, l]) => `<button data-scoresub="${k}" class="${S.scoresSub === k ? 'on' : ''}">${esc(l)}</button>`).join('')}</div>`;
+      <div class="tabs">${[['all', 'All'], ['fav', 'Following'], ...evs.map((t) => [t.id, evName(t)])].map(([k, l]) => `<button data-scoresub="${k}" class="${S.scoresSub === k ? 'on' : ''}">${esc(l)}</button>`).join('')}</div>`;
     const evCards = evs.map((t) => {
       const st = tournamentState(t); const lc = (D.live[t.id]?.matches || []).filter((m) => ['live'].includes(m.status)).length;
       const finalDone = D.events[t.id]?.draws && (() => { const r = D.events[t.id].draws.rounds; const f = r[r.length - 1]?.matches[0]; return f && f.winner != null ? (f.winner === 0 ? f.a : f.b) : null; })();
       return `<button class="ev" data-open="${t.id}">
-        <div class="row"><span class="cat ${catClass(t.type)}">${catLabel(t.type)}</span>${lc ? `<span class="pill live">${lc} live</span>` : st === 'live' ? '<span class="pill soft">This week</span>' : ''}</div>
-        <div class="name">${esc(t.city)}</div><div class="where">${esc(t.name)}</div>
+        <div class="row"><span class="cat ${catClass(t.type)}">${catLabel(t.type)}</span>${lc ? `<span class="pill live">${lc} live</span>` : st === 'live' ? '<span class="pill soft">This week</span>' : st === 'upcoming' ? `<span class="pill soft">${t.start === addDays(today10(), 1) ? 'Tomorrow' : 'Starts ' + esc(fmtDay(t.start))}</span>` : ''}</div>
+        <div class="name">${esc(evName(t))}</div><div class="where">${esc(evWhere(t))}</div>
         <div class="foot"><span>${flag(t.flag)} ${esc(fmtRange(t))}</span><span class="surf ${esc(t.surface)}">${esc(t.surface || '')}</span></div>
         ${finalDone ? `<div class="foot"><span>Champion</span><b style="color:var(--fg)">${esc(pname(finalDone.players[0]))}</b></div>` : ''}
       </button>`;
     }).join('');
     const body = `<div class="pad">
-      ${S.scoresSub === 'all' || S.scoresSub === 'fav' ? `<section class="stack"><div class="section-h"><h2>This week</h2><span class="meta">${evs.length} event${evs.length === 1 ? '' : 's'}</span></div><div class="events">${evCards}</div></section>` : `<button class="btn ghost" data-open="${esc(S.scoresSub)}">Open ${esc(tById(S.scoresSub)?.city)}: draws, results & schedule</button>`}
+      ${S.scoresSub === 'all' || S.scoresSub === 'fav' ? `<section class="stack"><div class="section-h"><h2>This week</h2><span class="meta">${evs.length} event${evs.length === 1 ? '' : 's'}</span></div>${evCards ? `<div class="events">${evCards}</div>` : '<div class="empty">No tournaments on right now.</div>'}</section>` : `<button class="btn ghost" data-open="${esc(S.scoresSub)}">Open ${esc(tById(S.scoresSub)?.name)}</button>`}
       <section class="stack"><div class="section-h"><h2>Live now</h2><span class="meta">${onF.length ? onF.length + ' on court' : ''}</span></div>
         ${onF.length ? onF.map((m) => matchCard(m)).join('') : `<div class="empty">No matches on court right now${S.scoresSub === 'fav' ? ' for the players you follow' : ''}.</div>`}</section>
       <section class="stack"><div class="section-h"><h2>Up next</h2><span class="meta">Times in ${esc(tzName())}</span></div>
-        ${upF.length ? upF.slice(0, 8).map(schedCard).join('') : '<div class="empty">The next order of play hasn\'t been released yet.</div>'}</section>
+        ${upF.length || filt(xNext).length ? upF.slice(0, 8).map(schedCard).join('') + filt(xNext).slice(0, 8).map(extraSched).join('') : '<div class="empty">The next order of play hasn\'t been released yet.</div>'}</section>
+      ${(S.scoresSub === 'all' || S.scoresSub === 'fav') && evs.length < 4 ? comingUp() : ''}
       <section class="stack"><div class="section-h"><h2>Latest results</h2></div>
         ${recentF.length ? recentF.slice(0, 16).map((m) => matchCard(m)).join('') : '<div class="empty">No results yet.</div>'}</section>
     </div>`;
@@ -997,17 +1253,18 @@
 
   // ---------------------------------------------------------------- Tournament detail
   function viewTournament(v) {
-    const t = tById(v.id); const ev = D.events[t.id]; const st = tournamentState(t);
-    const hasEvent = !!(ev || D.live[t.id]);
+    const t = tById(v.id); if (!t) { S.view = null; return viewScores(); }
+    const ev = D.events[t.id]; const st = tournamentState(t); const xe = X(t.id);
+    const hasEvent = !!(ev || (D.live[t.id] && st === 'live'));
     const year = Number((t.start || '').slice(0, 4)) || new Date().getFullYear();
-    const espnOk = !['UC', 'DCR', 'LVR', 'BJK'].includes(t.type) && !!t.start;
-    const subs = hasEvent ? [['live', 'Live'], ['results', 'Results'], ['schedule', 'Schedule'], ['draw', 'Draws'], ['about', 'About']]
+    const espnOk = !['UC', 'DCR', 'LVR', 'BJK', 'EXH', 'UTS'].includes(t.type) && !!t.start;
+    const subs = xe ? extraSubs(t, xe) : t.extra ? [['about', 'Overview']] : hasEvent ? [['live', 'Live'], ['results', 'Results'], ['schedule', 'Schedule'], ['draw', 'Draws'], ['about', 'About']]
       : st === 'past' ? [...(espnOk ? [['past', 'Results']] : []), ['about', 'Overview']]
-      : [['about', 'Overview'], ['field', t.type === 'WC' || t.type === 'XXI' ? 'Qualifying' : D.tour === 'wta' ? 'Field' : 'Projected field'], ...(espnOk ? [['lastyear', `${year - 1} results`]] : [])];
+      : [['about', 'Overview'], ['field', t.type === 'WC' || t.type === 'XXI' ? 'Qualifying' : fieldFor(t) ? 'Predictions' : D.tour === 'wta' ? 'Field' : 'Projected field'], ...(espnOk ? [['lastyear', `${year - 1} results`]] : [])];
     if (!v.sub || !subs.some(([k]) => k === v.sub)) v.sub = subs[0][0];
     const head = `<div class="top-row"><button class="back" data-back>${ICON.back}<span>Back</span></button><span style="flex:1"></span><span class="cat ${catClass(t.type)}">${catLabel(t.type)}</span></div>
-      <div class="top-row" style="margin-top:6px"><h1>${esc(t.city)}</h1></div>
-      <div class="sub">${esc(t.name)} · ${esc(fmtRange(t))}${st === 'live' ? ' · <span class="pill live" style="height:18px">On now</span>' : ''}</div>
+      <div class="top-row" style="margin-top:6px"><h1>${esc(evName(t))}</h1></div>
+      <div class="sub">${esc(evWhere(t))}${t.start || t.when ? ' · ' + esc(t.start ? fmtRange(t) : t.when) : ''}${st === 'live' ? ' · <span class="pill live" style="height:18px">On now</span>' : ''}</div>
       <div class="tabs">${subs.map(([k, l]) => `<button data-sub="${k}" class="${v.sub === k ? 'on' : ''}">${l}</button>`).join('')}</div>`;
     let body = '';
     if (v.sub === 'live') {
@@ -1040,6 +1297,8 @@
       body = espnResultsView(t, year - 1);
     } else if (v.sub === 'draw') {
       body = drawView(t, ev);
+    } else if (xe && ['ties', 'xmatches', 'table', 'squads', 'about'].includes(v.sub)) {
+      body = extraBody(t, xe, v.sub);
     } else if (v.sub === 'about') {
       body = aboutView(t, hasEvent);
     } else if (v.sub === 'field') {
@@ -1078,7 +1337,7 @@
       };
       return `<div class="dmatch">${row(m.a, m.winner === 0, m.winner === 1)}${row(m.b, m.winner === 1, m.winner === 0)}</div>`;
     }).join('');
-    return `${segs}${groupsHtml}
+    return `${segs}${groupsHtml}${S.drawType === 'sgl' && !q ? titleChances(t) : ''}
       <div class="search">${ICON.search}<input id="drawq" placeholder="Find a player in the draw" value="${esc(S.drawQuery)}" autocomplete="off"></div>
       <div class="chips">${draw.rounds.map((x, i) => `<button class="chip ${i === ri ? 'on' : ''}" data-round="${i}">${esc(roundShort(x.name))}</button>`).join('')}</div>
       <div class="section-h"><h2>${esc(r.name)}</h2><span class="meta">Tap a player to see their path</span></div>
@@ -1113,18 +1372,20 @@
     }
     if (E === null || E === undefined) return '<div class="empty">Loading the entry list…</div>';
     if (!E) return `<p class="note" style="margin:0">The WTA hasn’t published the entry list yet, so this is a projection.</p>${fieldView(t)}`;
-    const last = new Set(D.lastYear[t.id] || []); const champ = D.champions[t.id];
+    const last = new Set(D.lastYear[t.id] || []); const champ = D.champions[t.id]; const top = fieldFor(t) ? titleChances(t) : '';
     const ENTRY = { M: '', Q: 'Qualifier', WC: 'Wildcard', Wc: 'Wildcard', PR: 'Protected', SE: 'Special exempt', Alt: 'Alternate', ALT: 'Alternate', LL: 'Lucky loser' };
     const rows = E.eventPlayers.map((e) => { const pl = (e.players || [])[0] || {}; const id = 'W' + pl.id; const p = player(id) || { id, name: titleCase(pl.fullName || ''), country: pl.countryCode }; return { id, p, seed: /^\d+$/.test(e.seed || '') ? +e.seed : null, entry: ENTRY[e.entryType] ?? e.entryType, rank: player(id)?.rank || null, out: e.eliminated }; })
       .sort((a, b) => (a.seed || 999) - (b.seed || 999) || (a.rank || 9999) - (b.rank || 9999));
     const favIn = rows.filter((r) => isFav(r.id));
-    return `<p class="note" style="margin:0">The WTA’s entry list for the main draw. Seeds appear once the draw is made.</p>
+    return `${top}<p class="note" style="margin:0">The WTA’s entry list for the main draw. Seeds appear once the draw is made.</p>
       <div class="facts"><div><span class="eyebrow">Players entered</span><b>${rows.length}</b></div><div><span class="eyebrow">Players you follow</span><b>${favIn.length ? favIn.map((r) => esc(pname(r.p).split(' ').pop())).join(', ') : 'None entered'}</b></div></div>
       <div class="list">${rows.map((r) => `<button class="rk-row ${isFav(r.id) ? 'fav' : ''}" data-player="${esc(r.id)}"><span class="n num">${r.rank || '–'}</span>
         <span class="p">${avatar(r.p)}<span style="min-width:0"><div class="pn">${flag(r.p.country)} ${esc(pname(r.p))}</div><div class="pm">${champ === r.id ? '<span class="crown">Defending champion</span> · ' : ''}${[r.seed ? 'Seed ' + r.seed : '', r.entry, last.has(r.id) ? 'Played here last year' : ''].filter(Boolean).join(' · ') || 'Main draw'}</div></span></span>
         <span class="status-chip ${r.entry ? 'likely' : 'in'}">${r.entry ? esc(r.entry) : 'In'}</span></button>`).join('')}</div>`;
   }
   function fieldView(t) {
+    const F = fieldFor(t); if (F) return modelFieldView(t, F);
+    if (t.type === 'WC') { const Z = seasonView(); const n = (modelFor(D.tour === 'wta' ? 'wta' : 'atp') || {}).season; if (Z && n.year === Number(t.start.slice(0, 4))) return Z; }
     const pr = D.projections[t.id];
     if (!pr) return '<div class="empty">No projection for this event yet. Projections appear once it is within the next few weeks.</div>';
     const last = new Set(D.lastYear[t.id] || []);
@@ -1143,27 +1404,29 @@
   // ---------------------------------------------------------------- Calendar
   function viewCalendar() {
     const W = D.tour === 'wta';
-    const F = { all: () => true, GS: (t) => t.type === 'GS', 1000: (t) => t.type === '1000', 500: (t) => t.type === '500', 250: (t) => t.type === '250', 125: (t) => t.type === '125', other: (t) => !['GS', '1000', '500', '250', '125'].includes(t.type) };
+    const F = { all: () => true, GS: (t) => t.type === 'GS', 1000: (t) => t.type === '1000', 500: (t) => t.type === '500', 250: (t) => t.type === '250', 125: (t) => t.type === '125', other: (t) => !['GS', '1000', '500', '250', '125', 'EXH', 'UTS'].includes(t.type), exh: (t) => ['EXH', 'UTS'].includes(t.type) };
     if (!F[S.calFilter] || (!W && S.calFilter === '125')) S.calFilter = 'all';
     const list = D.tournaments.filter(F[S.calFilter]).filter((t) => S.calPast || tournamentState(t) !== 'past');
-    const byMonth = {};
+    const tbc = (D.undated || []).filter(F[S.calFilter]); const byMonth = {};
     list.forEach((t) => { const k = (t.start || '').slice(0, 7); (byMonth[k] ||= []).push(t); });
-    const head = `<div class="top-row"><h1>Calendar</h1>${tourSwitch()}</div><div class="sub">${D.tournaments[0]?.start?.slice(0, 4)} season · ${D.tournaments.length} events</div>
-      <div class="tabs">${(W ? [['all', 'All'], ['GS', 'Grand Slams'], ['1000', 'WTA 1000'], ['500', 'WTA 500'], ['250', 'WTA 250'], ['125', 'WTA 125'], ['other', 'Finals & team']] : [['all', 'All'], ['GS', 'Grand Slams'], ['1000', 'Masters 1000'], ['500', 'ATP 500'], ['250', 'ATP 250'], ['other', 'Team & Finals']]).map(([k, l]) => `<button data-calf="${k}" class="${S.calFilter === k ? 'on' : ''}">${l}</button>`).join('')}</div>`;
+    const head = `<div class="top-row"><h1>Calendar</h1>${tourSwitch()}</div><div class="sub">${D.tournaments[D.tournaments.length - 1]?.start?.slice(0, 4)} season · ${D.tournaments.length} events</div>
+      <div class="tabs">${(W ? [['all', 'All'], ['GS', 'Grand Slams'], ['1000', 'WTA 1000'], ['500', 'WTA 500'], ['250', 'WTA 250'], ['125', 'WTA 125'], ['other', 'Finals & team'], ['exh', 'Exhibitions']] : [['all', 'All'], ['GS', 'Grand Slams'], ['1000', 'Masters 1000'], ['500', 'ATP 500'], ['250', 'ATP 250'], ['other', 'Team & Finals'], ['exh', 'Exhibitions']]).map(([k, l]) => `<button data-calf="${k}" class="${S.calFilter === k ? 'on' : ''}">${l}</button>`).join('')}</div>`;
     const body = `<div class="pad" style="gap:10px">
       <button class="chip ${S.calPast ? 'on' : ''}" data-calpast style="align-self:flex-start">${S.calPast ? 'Hide' : 'Show'} completed events</button>
-      ${Object.entries(byMonth).map(([k, ts]) => `<div id="m-${k}"><div class="month-h">${esc(dateFrom(k + '-01').toLocaleDateString('en-NZ', { month: 'long', year: 'numeric', timeZone: 'UTC' }))}</div><div class="list">${ts.map(calRow).join('')}</div></div>`).join('') || '<div class="empty">No events match that filter.</div>'}
+      ${Object.entries(byMonth).map(([k, ts]) => `<div id="m-${k}"><div class="month-h">${esc(dateFrom(k + '-01').toLocaleDateString('en-NZ', { month: 'long', year: 'numeric', timeZone: 'UTC' }))}</div><div class="list">${ts.map(calRow).join('')}</div></div>`).join('') || (tbc.length ? '' : '<div class="empty">No events match that filter.</div>')}
+      ${tbc.length ? `<div><div class="month-h">Dates to be announced</div><div class="list">${tbc.map(calRow).join('')}</div></div>` : ''}
     </div>`;
     return { head, body };
   }
   function calRow(t) {
     const st = tournamentState(t); const a = t.start ? dateFrom(t.start) : null;
-    const hasProj = !!D.projections[t.id]; const champ = D.champions[t.id];
+    const fc = fieldFor(t), xe = X(t.id); const hasProj = !!fc || !!D.projections[t.id]; const champ = D.champions[t.id]; const win = xe && (st === 'past' ? xe.champion : xe.holder);
+    const xline = win ? `${st === 'past' ? 'Won by' : 'Holder'} ${esc(win.name ? win.name.split(' ').pop() : win.label || cname(win.country))}` : ''; const fav1 = fc && fc.title[0] && fc.title[0].p >= 12 ? `Favourite ${esc((fc.title[0].n || pname(player(fc.title[0].id) || fc.title[0])).split(' ').pop())}` : hasProj ? 'Field projected' : '';
     const lc = (D.live[t.id]?.matches || []).filter((m) => m.status === 'live').length;
     return `<button class="cal-row ${st === 'past' ? 'past' : ''} ${st === 'live' ? 'now' : ''}" data-open="${t.id}">
       <span class="d"><b>${a ? a.getUTCDate() : ''}</b><small>${a ? a.toLocaleDateString('en-NZ', { month: 'short', timeZone: 'UTC' }) : ''}</small></span>
-      <span class="mid"><span class="t">${esc(t.city)}</span><span class="s">${flag(t.flag)}<span>${esc(fmtRange(t))}</span>${t.surface ? `<span class="surf ${esc(t.surface)}">${esc(t.surface)}${t.inOut === 'Indoor' ? ' (i)' : ''}</span>` : ''}</span>
-        ${st === 'upcoming' && (hasProj || champ) ? `<span class="s" style="color:var(--accent);font-weight:700">${champ ? 'Holder ' + esc(pname(player(champ) || { name: champ }).split(' ').pop()) : ''}${champ && hasProj ? ' · ' : ''}${hasProj ? 'Field projected' : ''}</span>` : ''}</span>
+      <span class="mid"><span class="t">${esc(evName(t))}</span><span class="s">${flag(t.flag)}<span>${esc(t.start ? fmtRange(t) : t.when)}</span>${t.surface ? `<span class="surf ${esc(t.surface)}">${esc(t.surface)}${t.inOut === 'Indoor' ? ' (i)' : ''}</span>` : ''}</span>
+        ${xline ? `<span class="s" style="color:var(--accent);font-weight:700">${xline}</span>` : ''}${!xe && st === 'upcoming' && (hasProj || champ) ? `<span class="s" style="color:var(--accent);font-weight:700">${champ ? 'Holder ' + esc(pname(player(champ) || { name: champ }).split(' ').pop()) : ''}${champ && fav1 ? ' · ' : ''}${fav1}</span>` : ''}</span>
       <span style="display:flex;flex-direction:column;align-items:flex-end;gap:6px"><span class="cat ${catClass(t.type)}">${catLabel(t.type)}</span>${st === 'live' ? (lc ? '<span class="pill live">Live</span>' : '<span class="pill soft">Now</span>') : ''}</span>
     </button>`;
   }
@@ -1192,7 +1455,8 @@
   };
   const RKW = { singles: [['sgl', 'Official'], ['sgl_live', 'Live'], ['sgl_race', 'Race to the Finals']], doubles: [['dbl', 'Official'], ['dbl_live', 'Live'], ['dbl_race', 'Team race']] };
   function viewRankings() {
-    const lists = (D.tour === 'wta' ? RKW : RK)[S.rkKind];
+    const outlook = S.rkKind === 'singles' && ((modelFor(D.tour === 'wta' ? 'wta' : 'atp') || {}).season || null);
+    const lists = [...(D.tour === 'wta' ? RKW : RK)[S.rkKind], ...(outlook ? [['outlook', `${outlook.year} forecast`]] : [])];
     if (!lists.some(([k]) => k === S.rkList)) S.rkList = lists[0][0];
     const R = D.rankings[S.rkList] || { rows: [] };
     const q = S.rkQuery.trim().toLowerCase();
@@ -1202,6 +1466,7 @@
     const cut = { sgl_race: 8, nextgen: 7, dbl_race: 8 }[S.rkList];
     const head = `<div class="top-row"><h1>Rankings</h1>${tourSwitch()}</div><div class="sub">${D.tour === 'wta' ? 'WTA Rankings' : 'PIF ATP Rankings'}${R.asOf ? ' · ' + esc(R.asOf.replace(/\./g, '-')) : ''}</div>
       <div class="tabs">${lists.map(([k, l]) => `<button data-rklist="${k}" class="${S.rkList === k ? 'on' : ''}">${l}</button>`).join('')}</div>`;
+    if (S.rkList === 'outlook') return { head, body: `<div class="pad" style="gap:12px">${seasonView()}</div>` };
     const sub = (r) => {
       if (S.rkList.endsWith('_live')) return r.current ? esc(r.current) : r.age ? `Age ${esc(r.age)}` : '';
       if (S.rkList === 'sgl' || S.rkList === 'dbl') return [r.age && `Age ${esc(r.age)}`, r.tourns && `${r.tourns} events`, r.dropping && `dropping ${fmtNum(r.dropping)}`].filter(Boolean).join(' · ');
@@ -1235,28 +1500,36 @@
       if (!inA && !inB) continue;
       const t = tById(m.tid); const opp = inA ? m.b : m.a;
       const vs = opp.players.map(shortName).join('/');
-      if (isOn(m)) return { live: true, text: `${m.status === 'live' ? 'Playing now' : 'On court'} vs ${vs} · ${t.city} ${roundShort(m.round)}` };
+      if (isOn(m)) return { live: true, text: `${m.status === 'live' ? 'Playing now' : 'On court'} vs ${vs} · ${evName(t)} ${roundShort(m.round)}` };
+    }
+    for (const t of currentEvents()) {
+      if (!X(t.id)) continue; const m = extraMatches(t).find((q) => q.winner == null && !schedDays(t.id).has(q.iso) && (!q.iso || q.iso >= addDays(today10(), -1)) && [q.a, q.b].some((x) => x.players.some((p) => p.id === id))); if (!m) continue;
+      const o = (m.a.players.some((p) => p.id === id) ? m.b : m.a).players; return { text: `Next: ${o.length ? 'vs ' + o.map(pname).join('/') : 'opponent TBD'} · ${t.name} · ${m.utc ? fmtWeekday(m.utc) + ' ' + fmtTime(m.utc) : m.date || 'time TBC'}` };
     }
     for (const t of currentEvents()) {
       const up = scheduleItems(t.id).find((m) => !/defeat/i.test(m.status) && !m.score && [m.a, m.b].some((x) => x.players.some((p) => p.id === id)));
-      if (up) { const opp = up.a.players.some((p) => p.id === id) ? up.b : up.a; return { text: `Next: ${opp.players.length ? 'vs ' + opp.players.map((p) => p.name).join('/') : 'opponent TBD'} · ${t.city} · ${up.estUtc ? fmtWeekday(up.estUtc) + ' ' + (up.utc ? '' : '≈ ') + fmtTime(up.estUtc) : 'time TBC'}` }; }
+      if (up) { const opp = up.a.players.some((p) => p.id === id) ? up.b : up.a; return { text: `Next: ${opp.players.length ? 'vs ' + opp.players.map((p) => p.name).join('/') : 'opponent TBD'} · ${evName(t)} · ${up.estUtc ? fmtWeekday(up.estUtc) + ' ' + (up.utc ? '' : '≈ ') + fmtTime(up.estUtc) : 'time TBC'}` }; }
     }
     for (const t of currentEvents()) {
       const g = (D.events[t.id]?.groups || []).find((x) => x.rows.some((r) => r.players.some((p) => p.id === id)));
-      if (g) { const r = g.rows.find((x) => x.players.some((p) => p.id === id)); return { text: `${t.city} · ${g.name}${r.matches ? ' · ' + r.matches : ''}` }; }
+      if (g) { const r = g.rows.find((x) => x.players.some((p) => p.id === id)); return { text: `${evName(t)} · ${g.name}${r.matches ? ' · ' + r.matches : ''}` }; }
     }
     for (const t of currentEvents()) {
       for (const [dk, label] of [['draws', ''], ['drawsDbl', ' (doubles)']]) {
         const dr = D.events[t.id]?.[dk]; if (!dr) continue;
         const path = drawPath(dr, id); if (!path) continue;
-        if (path.lostIn) return { text: `Out in the ${path.lostIn}${label} at ${t.city}` };
+        if (path.lostIn) return { text: `Out in the ${path.lostIn}${label} at ${evName(t)}` };
         const nx = path.rounds.find((r) => !r.played);
-        if (nx) return { text: `${t.city}${label} · ${roundShort(nx.name)} next${nx.opp.length === 1 && nx.opp[0].players?.[0]?.id ? ' vs ' + nx.opp[0].players.map(shortName).join('/') : ''}` };
-        return { text: `${t.city} champion${label}` };
+        if (nx) return { text: `${evName(t)}${label} · ${roundShort(nx.name)} next${nx.opp.length === 1 && nx.opp[0].players?.[0]?.id ? ' vs ' + nx.opp[0].players.map(shortName).join('/') : ''}` };
+        return { text: `${evName(t)} champion${label}` };
       }
     }
+    const ex = D.tournaments.find((t) => X(t.id) && t.start >= today10() && t.start <= addDays(today10(), 21) && ((X(t.id).squads || []).some((q) => (q.players || []).some((n) => known({ name: n }, X(t.id).tours).id === id)) || (X(t.id).field || []).some(([n]) => known({ name: n }, X(t.id).tours).id === id)));
+    const M = modelFor(/^W\d/.test(id) ? 'wta' : 'atp'); const nx = M && D.tournaments.filter((t) => t.start > today10() && t.start <= addDays(today10(), 75) && M.fields[t.id] && M.fields[t.id].start === t.start).map((t) => ({ t, p: (M.fields[t.id].players.find((x) => x.id === id) || {}).p || 0 })).find((x) => x.p >= 50);
+    if (ex && (!nx || ex.start <= nx.t.start)) return { text: `Next: ${ex.name}, ${fmtDay(ex.start)}` };
+    if (nx) return { text: `Next: ${evName(nx.t)}, ${fmtDay(nx.t.start)}${nx.p >= 96 ? '' : ` (${nx.p}% likely)`}` };
     const nextT = D.tournaments.filter((t) => tournamentState(t) === 'upcoming').find((t) => D.projections[t.id]?.players.some((p) => p.id === id));
-    return { text: nextT ? `Not playing this week · projected for ${nextT.city}` : 'Not playing this week' };
+    return { text: nextT ? `Not playing this week · projected for ${evName(nextT)}` : 'Not playing this week' };
   }
   function viewFollowing() {
     const q = S.addQuery.trim().toLowerCase();
@@ -1285,7 +1558,7 @@
           <div class="toggle-row"><div class="lbl"><b>Top spacing</b><small>If the top of Baseline sits under the clock or camera, pick More</small></div><div class="seg" style="min-width:190px">${[['auto', 'Auto'], ['on', 'More'], ['off', 'Less']].map(([k, l]) => `<button data-topfix="${k}" class="${S.topFix === k ? 'on' : ''}">${l}</button>`).join('')}</div></div>
           ${store.get('problems', []).length ? `<div class="toggle-row"><div class="lbl"><b>Recent problems</b><small>${esc(store.get('problems', []).slice(0, 3).map((x) => `${ago(x.at)}: ${x.msg} (${x.tour} ${x.tab}${x.view ? ' ' + x.view : ''})`).join(' · '))}</small></div><button class="btn ghost" data-clearproblems style="padding:8px 12px">Clear</button></div>` : ''}
           <div class="toggle-row"><div class="lbl"><b>This screen</b><small>${esc([SCREEN.model ? SCREEN.model + ' size' : null, SCREEN.size, 'layout ' + (document.documentElement.dataset.size || '?'), 'top ' + SCREEN.top + (SCREEN.fallback ? ' (fixed)' : ''), SCREEN.standalone ? 'Home Screen app' : 'in browser'].filter(Boolean).join(' · '))}</small></div></div>
-          <div class="toggle-row"><div class="lbl"><b>Data</b><small>${D.source === 'snapshot' ? 'Preview snapshot taken ' + esc(new Date(D.generatedAt).toLocaleString('en-NZ', { timeZone: tz(), day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })) + '. The installed app refreshes live.' : (D.dataAt ? 'ATP: live scores straight from ATP every 20 s; draws, order of play, results and rankings from the updater on your computer, last refreshed ' + esc(ago(D.dataAt)) + '. WTA: everything straight from the WTA through the Baseline service, live scores every 20 s.' : 'Live from atptour.com · scores every 20 s, everything else every 5 min')}</small></div></div>
+          <div class="toggle-row"><div class="lbl"><b>Data</b><small>${D.source === 'snapshot' ? 'Preview snapshot taken ' + esc(new Date(D.generatedAt).toLocaleString('en-NZ', { timeZone: tz(), day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })) + '. The installed app refreshes live.' : (D.dataAt ? 'ATP: live scores straight from ATP every 20 s; draws, order of play and rankings from the updater on your computer, last refreshed ' + esc(ago(D.dataAt)) + ', with ESPN taking over by itself when the computer is off. WTA: everything straight from the WTA through the Baseline service, live scores every 20 s. Predictions, team events and exhibitions: worked out in the cloud' + (MODEL ? ', updated ' + esc(ago(MODEL.at)) : '') + '. App version ' + esc(window.BASELINE_BUILD || 'dev') + '.' : 'Live from atptour.com · scores every 20 s, everything else every 5 min')}</small></div></div>
         </div>
       </section>
     </div>`;
@@ -1304,6 +1577,7 @@
     if (!S.sheet) { host.innerHTML = ''; return; }
     const open = host.querySelector('.sheet'); const same = open && open.dataset.pid === S.sheet.id && !host.querySelector('.sheet-wrap.closing');
     if (soft && same && touching) { S._sheetDue = true; return; }
+    if (S.sheet.match) { const M = matchSheet(S.sheet.id); return showSheet(host, open, same, S.sheet.id, M.title, M.html); }
     const id = S.sheet.id; const p = player(id) || { id, name: S.sheet.name || 'Player' };
     const find = (k) => D.rankings[k]?.rows.find((r) => r.players.some((x) => x.id === id));
     const sg = find('sgl'), lv = find('sgl_live'), rc = find('sgl_race'), db = find('dbl'), ng = find('nextgen');
@@ -1313,8 +1587,9 @@
     for (const t of currentEvents()) {
       for (const [dk, lab] of [['draws', 'Singles'], ['drawsDbl', 'Doubles']]) {
         const dr = D.events[t.id]?.[dk]; if (!dr) continue; const path = drawPath(dr, id); if (!path) continue;
+        const od = dk === 'draws' ? oddsFor(t, dr) : null; const mine = od && od.get(id); const reach = (nm) => { const k = mine ? dr.rounds.findIndex((x) => x.name === nm) : -1; return k >= 0 && mine[k] > 0 && mine[k] < 1 ? ` · ${mine[k] < 0.01 ? '<1%' : pct(mine[k])} to win it` : ''; };
         pathHtml += `<section class="stack"><div class="section-h"><h2>${esc(t.city)} ${lab.toLowerCase()} path</h2><span class="meta">${path.lostIn ? 'Eliminated' : 'Possible opponents'}</span></div>
-          ${path.rounds.map((r) => `<div class="path-r"><div class="rh"><span>${esc(r.name)}</span><span class="${r.played ? (r.won ? 'pos' : 'neg') : 'muted'}" style="font-size:12.5px">${r.played ? (r.won ? 'Won' : 'Lost') : r.opp.length === 1 ? 'Opponent' : r.opp.length + ' possible'}</span></div>
+          ${path.rounds.map((r) => `<div class="path-r"><div class="rh"><span>${esc(r.name)}</span><span class="${r.played ? (r.won ? 'pos' : 'neg') : 'muted'}" style="font-size:12.5px">${r.played ? (r.won ? 'Won' : 'Lost') : (r.opp.length === 1 ? 'Opponent' : r.opp.length + ' possible') + reach(r.name)}</span></div>
             <div class="opp">${r.opp.slice(0, 16).map((tm) => `<button data-player="${esc(tm.players[0].id || '')}">${tm.players.length === 1 ? avatar(tm.players[0], 'sm') : ''}${flag(tm.players[0].country)} ${esc(tm.players.map((x) => shortName(x)).join('/'))}${tm.seed ? ` <span class="seed">(${tm.seed})</span>` : ''}</button>`).join('')}${r.opp.length > 16 ? `<span class="muted" style="font-size:12px;align-self:center">+${r.opp.length - 16} more</span>` : ''}</div></div>`).join('')}</section>`;
       }
     }
@@ -1328,10 +1603,14 @@
       </div>
       <div style="display:flex;gap:8px"><button class="btn" style="flex:1" data-fav="${esc(id)}">${isFav(id) ? ICON.star + ' Following' : ICON.starO + ' Follow'}</button>
         ${slug ? `<a class="btn ghost" href="${/^W\d/.test(id) ? `https://www.wtatennis.com/players/${id.slice(1)}/${slug}` : `https://www.atptour.com/en/players/${slug}/${id.toLowerCase()}/overview`}" target="_blank" rel="noopener">${ICON.ext} Profile</a>` : ''}</div>
+      ${strengthBlock(id, p)}
       ${rankingBlock(id)}
       ${pathHtml}`;
+    showSheet(host, open, same, id, p.name, bodyHtml);
+  }
+  function showSheet(host, open, same, id, title, bodyHtml) {
     if (same) { const b = open.querySelector('.sheet-body'); const y = open.scrollTop; b.innerHTML = bodyHtml; open.scrollTop = y; return; }
-    host.innerHTML = `<div class="sheet-wrap" data-closesheet><div class="sheet" role="dialog" aria-label="${esc(p.name)}" data-pid="${esc(id)}">
+    host.innerHTML = `<div class="sheet-wrap" data-closesheet><div class="sheet" role="dialog" aria-label="${esc(title)}" data-pid="${esc(id)}">
       <div class="sheet-bar"><span class="grab"></span><button class="sheet-x" data-closesheetbtn aria-label="Close">${ICON.close}</button></div>
       <div class="sheet-body">${bodyHtml}</div>
     </div></div>`;
@@ -1501,15 +1780,21 @@
     syncPush();
   }
   document.addEventListener('click', (e) => {
-    const el = e.target.closest('[data-tab],[data-open],[data-back],[data-sub],[data-scoresub],[data-calf],[data-calpast],[data-newsf],[data-rkkind],[data-rklist],[data-fav],[data-player],[data-drawplayer],[data-drawtype],[data-round],[data-restype],[data-notif],[data-perm],[data-pushtest],[data-testnotif],[data-clearfeed],[data-theme-set],[data-closesheet],[data-closesheetbtn],[data-topfix],[data-tour],[data-clearproblems],[data-rkmore]');
+    const el = e.target.closest('[data-tab],[data-open],[data-back],[data-sub],[data-scoresub],[data-calf],[data-calpast],[data-newsf],[data-rkkind],[data-rklist],[data-fav],[data-player],[data-drawplayer],[data-drawtype],[data-round],[data-restype],[data-notif],[data-perm],[data-pushtest],[data-testnotif],[data-clearfeed],[data-theme-set],[data-closesheet],[data-closesheetbtn],[data-topfix],[data-tour],[data-clearproblems],[data-rkmore],[data-match],[data-tie],[data-tiestage],[data-update]');
     if (!el) return;
     const d = el.dataset;
     if ('closesheet' in d) { if (e.target === el) goBack(); return; }
     if ('closesheetbtn' in d) { goBack(); return; }
     if (d.fav !== undefined) { toggleFav(d.fav); S._keepScroll = true; render(); return; }
-    if (d.player !== undefined || d.drawplayer !== undefined) { const id = d.player ?? d.drawplayer; if (id) openSheet(id); return; }
+    if (d.player !== undefined || d.drawplayer !== undefined) { const id = d.player ?? d.drawplayer; if (id) { openSheet(id); return; } const up = el.closest('[data-match],[data-tie]'); if (!up) return; if (up.dataset.match) { openSheet(up.dataset.match, true); return; } S.openTie = S.openTie === up.dataset.tie ? null : up.dataset.tie; S._keepScroll = true; render(); return; }
+    if (d.match) { openSheet(d.match, true); return; }
+    if (d.tie) { S.openTie = S.openTie === d.tie ? null : d.tie; S._keepScroll = true; render(); return; }
+    if (d.tiestage) { S.tieStage = d.tiestage; render(); return; }
+    if ('update' in d) { location.reload(); return; }
     if (d.tab) { if (nav.mine()) { S._quietPop = true; history.go(-(history.state.baseline === 'sheet' && S.view ? 2 : 1)); } if (S.tab === d.tab && !S.view) { $('#screen').scrollTop = 0; return; } S.tab = d.tab; S.view = null; S.sheet = null; store.set('tab', S.tab); if (d.tab === 'following') { S.unread = 0; store.set('unread', 0); } if (d.tab === 'calendar') { const m = currentEvents()[0]?.start?.slice(0, 7); if (m) S._scrollTo = 'm-' + m; } const jump = !!S._scrollTo; if (!jump) $('#screen').scrollTop = 0; render(); if (!jump) $('#screen').scrollTop = 0; return; }
-    if (d.open) { if (!S.view) nav.push('view'); S._prev = { tab: S.tab, scroll: $('#screen').scrollTop }; S.view = { type: 'tournament', id: d.open }; S.drawRound = null; S.drawQuery = ''; S.resDay = 0; S.schedDay = null; S.pastRound = null; render(); $('#screen').scrollTop = 0; return; }
+    if (d.open) {
+      if (S.sheet) { const inView = !!S.view; if (nav.mine()) { if (inView) { S._quietPop = true; history.back(); } else { try { history.replaceState({ baseline: 'view' }, ''); } catch (e2) { /* fine */ } } } else if (!inView) nav.push('view'); S.sheet = null; renderSheet(); } else if (!S.view) nav.push('view');
+      S.openTie = null; S.tieStage = 'All'; S._prev = { tab: S.tab, scroll: $('#screen').scrollTop }; S.view = { type: 'tournament', id: d.open }; S.drawRound = null; S.drawQuery = ''; S.resDay = 0; S.schedDay = null; S.pastRound = null; render(); $('#screen').scrollTop = 0; return; }
     if ('back' in d) { goBack(); return; }
     if (d.sub) { S.view.sub = d.sub; render(); $('#screen').scrollTop = 0; return; }
     if (d.scoresub) S.scoresSub = d.scoresub;
@@ -1567,7 +1852,7 @@
     push(kind) { try { history.pushState({ baseline: kind }, ''); } catch (e) { /* not allowed here */ } },
     mine: () => !!(history.state && history.state.baseline),
   };
-  function openSheet(id) { if (!S.sheet) nav.push('sheet'); S.sheet = { id }; renderSheet(); const sh = $('.sheet'); if (sh) sh.scrollTop = 0; }
+  function openSheet(id, match = false) { if (!S.sheet) nav.push('sheet'); S.sheet = { id, match }; renderSheet(); const sh = $('.sheet'); if (sh) sh.scrollTop = 0; }
   function closeTop() { // close the panel if one is open, else leave the tournament
     if (S.sheet) {
       const w = $('.sheet-wrap'); S.sheet = null;
@@ -1644,13 +1929,13 @@
   // Last good data bundle, kept on the device so the app opens instantly and still shows something offline.
   const cache = {
     load() { try { return JSON.parse(localStorage.getItem('baseline.cache') || 'null'); } catch (e) { return null; } },
-    save(d) { try { localStorage.setItem('baseline.cache', JSON.stringify(d)); } catch (e) { /* full or unavailable */ } },
+    save(d) { try { localStorage.setItem('baseline.cache', JSON.stringify(slim(d))); } catch (e) { /* full or unavailable */ } },
   };
   const DIRECT = !!(window.BaselineLoader && window.BaselineLoader.direct);
   const setFlags = async () => { try { const f = D.flagsSvg || await (await fetch('/api/flags.svg')).text(); $('#flags').innerHTML = f; } catch (e) { /* flags optional */ } };
   const cacheW = {
     load() { try { return JSON.parse(localStorage.getItem('baseline.cacheW') || 'null'); } catch (e) { return null; } },
-    save(d) { try { localStorage.setItem('baseline.cacheW', JSON.stringify(d)); } catch (e) { /* full or unavailable */ } },
+    save(d) { try { localStorage.setItem('baseline.cacheW', JSON.stringify(slim(d))); } catch (e) { /* full or unavailable */ } },
   };
   // WTA: everything on first use, then this week's matches (live scores, results, order of play) every 20 s while the
   // WTA side is on screen, every minute if you only follow WTA players, and the calendar/rankings every 10 minutes.
@@ -1659,7 +1944,7 @@
     if (wtaBusy) return; wtaBusy = true;
     try {
       const W = await loadWta(DW, { matchesOnly: matchesOnly && !!DW });
-      const prevLive = DW && DW.live; DW = W; S.wtaError = null;
+      const prevLive = DW && DW.live; DW = mergeExtra(W); S.wtaError = null;
       // keep a copy for instant opening, but not every 20 s: writing half a megabyte that often makes a phone stutter
       if (!matchesOnly || Date.now() - (S._wtaSavedAt || 0) > 3 * 60e3) { cacheW.save(DW); S._wtaSavedAt = Date.now(); }
       if (prevLive) withD(DW, () => diffLive(prevLive, DW.live));
@@ -1667,6 +1952,66 @@
     } catch (e) { S.wtaError = String(e && e.message || e); if (S.tour === 'wta' && !DW) render(); }
     finally { wtaBusy = false; }
   }
+  const takeData = async (N) => { const prev = DA; DA = mergeExtra(N); await espnRefresh().catch(() => {}); cache.save(DA); withD(DA, () => diffSchedule(prev, N)); if (S.tour === 'atp') refresh(); };
+  // Live scores: ATP's own feed. If it refuses or fails, wait longer each time before asking again (never hammer it),
+  // and show ESPN's live scores until it answers.
+  const feed = { fails: 0, until: 0, espn: false };
+  async function espnLive() {
+    const A = DA; const week = await espnJson(`${ESPN}/scoreboard`, 25e3, shrinkWeek); const out = {}; const d = today10();
+    withD(A, () => {
+      for (const t of A.tournaments) {
+        if (t.extra || !t.start || t.start > addDays(d, 1) || t.end < addDays(d, -1)) continue; const ev = espnMatch(t, week); if (!ev) continue;
+        const on = ev.matches.filter((m) => m.state === 'in' && m.a && m.b); if (!on.length) continue;
+        out[t.id] = { id: t.id, title: t.name, city: t.city, day: null, matches: on.map((m) => ({ ...fromEspn(m, t.id, espnRounds(ev, m.dbl).name(m.round)), doubles: !!m.dbl, winner: null })) };
+      }
+    });
+    return { at: new Date().toISOString(), live: out };
+  }
+  const takeLive = async () => {
+    const A = DA; let L, espn = false;
+    if (Date.now() >= feed.until) {
+      try { L = await loadLive(); feed.fails = 0; feed.until = 0; }
+      catch (e) { if (navigator.onLine === false) throw e; feed.fails++; feed.until = Date.now() + Math.min(10 * 60e3, 30e3 * 2 ** feed.fails); }
+    }
+    if (!L) { if (DIRECT) return; L = await espnLive(); espn = true; }
+    const prev = A.live; A.live = L.live; A.generatedAt = L.at; const same = feed.espn === espn; feed.espn = espn;
+    if (same) withD(A, () => diffLive(prev, A.live)); // the two sources number matches differently
+    if (S.tour === 'atp') refresh();
+  };
+  // Coming back to the app (or pulling down) reads everything again straight away instead of waiting for the timers.
+  let catching = false;
+  async function catchUp() {
+    if (catching || !DA || !LIVE_MODE) return; catching = true;
+    try { await Promise.allSettled([takeLive(), DIRECT ? null : loadData().then(takeData), wtaRefresh(false), loadModel()]); } finally { catching = false; refresh(); }
+  }
+  // New version of Baseline: picked up by itself. It loads while the app is in the background or as you come back to it;
+  // if you're in the middle of something it waits, and shows a small bar to do it now.
+  let newBuild = null;
+  async function checkBuild(resumed = false) {
+    if (!window.BASELINE_BUILD || !(window.BaselineLoader && window.BaselineLoader.hosted)) return;
+    try {
+      const r = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' }); if (!r.ok) return; const v = (await r.json()).build; if (!v || v === window.BASELINE_BUILD) return;
+      const tried = store.get('reloadFor', {}); if (tried.v === v && Date.now() - tried.t < 15 * 60e3) return; // the page itself can lag a few minutes behind
+      newBuild = v; if (document.hidden || (resumed && !S.sheet && !document.querySelector('input:focus'))) return reloadNew();
+      if (!$('#update')) { const b = document.createElement('button'); b.id = 'update'; b.className = 'update'; b.dataset.update = ''; b.textContent = 'New version ready. Tap to update'; ($('#device') || document.body).appendChild(b); }
+    } catch (e) { /* offline */ }
+  }
+  function reloadNew() { store.set('reloadFor', { v: newBuild, t: Date.now() }); location.reload(); }
+  let hiddenAt = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { hiddenAt = Date.now(); if (newBuild) reloadNew(); return; }
+    if (hiddenAt && Date.now() - hiddenAt > 25e3) { catchUp(); checkBuild(true); }
+  });
+  addEventListener('online', () => { catchUp(); });
+
+  // Pull down at the top of a screen to refresh (Home Screen apps have no reload button)
+  (function () {
+    const scr = document.getElementById('screen'); if (!scr) return; let g = null; const el = document.createElement('div'); el.className = 'pull'; el.innerHTML = '<span></span>'; scr.parentNode.insertBefore(el, scr);
+    scr.addEventListener('touchstart', (e) => { g = scr.scrollTop <= 0 && !S.sheet && e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY, d: 0, on: false } : null; }, { passive: true });
+    scr.addEventListener('touchmove', (e) => { if (!g) return; const dx = e.touches[0].clientX - g.x, dy = e.touches[0].clientY - g.y; if (!g.on) { if (dy > 14 && dy > Math.abs(dx) * 1.8 && scr.scrollTop <= 0) g.on = true; else if (dy < -6 || Math.abs(dx) > 14) { g = null; return; } else return; } g.d = Math.min(90, (dy - 14) * 0.45); el.style.height = Math.max(0, g.d) + 'px'; el.classList.toggle('ready', g.d > 52); }, { passive: true });
+    const end = () => { if (!g || !g.on) { g = null; return; } const go = g.d > 52; g = null; el.classList.add('ease'); if (go) { el.style.height = '44px'; el.classList.add('busy'); const t0 = Date.now(); catchUp().finally(() => setTimeout(() => { el.style.height = '0px'; el.classList.remove('busy', 'ready'); }, Math.max(0, 600 - (Date.now() - t0)))); } else el.style.height = '0px'; setTimeout(() => el.classList.remove('ease'), 260); };
+    scr.addEventListener('touchend', end); scr.addEventListener('touchcancel', end);
+  })();
   async function boot() {
     if (window.ATP_DATA) DA = D = window.ATP_DATA;
     else {
@@ -1678,7 +2023,7 @@
         // First launch on the phone reads every page slowly (about a minute); after that the app opens from its saved copy.
         window.addEventListener('baseline-progress', (e) => { const el = document.getElementById('firstload'); if (el && e.detail.total) el.textContent = `Setting up for the first time… ${e.detail.done} of ${e.detail.total} pages. This takes about a minute, once.`; });
       }
-      try { const fresh = await loadData(); const prev = DA; DA = D = fresh; cache.save(DA); await setFlags(); if (prev) { S._keepScroll = true; } }
+      try { const fresh = await loadData(); const prev = DA; DA = D = mergeExtra(fresh); cache.save(DA); await setFlags(); if (prev) { S._keepScroll = true; } }
       catch (e) {
         if (!DA) { $('#screen').innerHTML = `<div class="pad"><div class="empty">Couldn't load data from atptour.com (${esc(e.message)}). ${DIRECT || window.BaselineLoader?.hosted ? 'Check your connection, wait a minute, then reopen Baseline.' : 'Check the Baseline window is still open, then reload.'}</div></div>`; return; }
       }
@@ -1686,16 +2031,17 @@
     if (window.ATP_FLAGS) $('#flags').innerHTML = window.ATP_FLAGS;
     if (S.tab === 'calendar') { const m = withD((S.tour === 'wta' ? DW : DA) || DA, () => currentEvents()[0]?.start?.slice(0, 7)); if (m) S._scrollTo = 'm-' + m; }
     render();
-    wtaRefresh();
+    wtaRefresh(); loadModel(); setInterval(() => { if (!document.hidden) loadModel(); }, 5 * 60e3);
+    setTimeout(checkBuild, 8000); setInterval(() => { if (!document.hidden) checkBuild(); }, 10 * 60e3);
     const fillFromEspn = () => espnRefresh().then((used) => { if (used && S.tour === 'atp') refresh(); }).catch(() => {});
     if (LIVE_MODE && !DIRECT) { fillFromEspn(); setInterval(() => { if (!document.hidden) fillFromEspn(); }, 3 * 60e3); }
     syncPush(); // keeps the alerts service's copy of followed players and alert switches current
     PUSH()?.needsTurnOn().then((v) => { if (v !== !!S.pushRenew) { S.pushRenew = v; refresh(); } }).catch(() => {});
     const calm = () => !document.querySelector('input:focus, select:focus');
     if (LIVE_MODE) {
-      setInterval(async () => { if (document.hidden || !DA) return; try { const A = DA; const L = await loadLive(); const prev = A.live; A.live = L.live; A.generatedAt = L.at; withD(A, () => diffLive(prev, A.live)); if (S.tour === 'atp') refresh(); } catch (e) { /* retry next tick */ } }, 20000);
+      setInterval(async () => { if (document.hidden || !DA) return; try { await takeLive(); } catch (e) { /* retry next tick */ } }, 20000);
       // The full refresh re-reads about 30 pages, so on the phone (no server in between) it runs less often.
-      setInterval(async () => { if (document.hidden) return; try { const N = await loadData(); const prev = DA; DA = N; await espnRefresh().catch(() => {}); cache.save(DA); withD(DA, () => diffSchedule(prev, N)); if (S.tour === 'atp') refresh(); } catch (e) { /* retry */ } }, DIRECT ? 600000 : 300000);
+      setInterval(async () => { if (document.hidden) return; try { const N = await loadData(); await takeData(N); } catch (e) { /* retry */ } }, DIRECT ? 600000 : 300000);
     }
     let wtaTicks = 0;
     setInterval(() => {
@@ -1713,7 +2059,7 @@
       players: S.favs.map((id) => withD(dataFor(id), () => { const p = player(id) || { id, name: id }; let st = { text: '' }; try { st = playerStatus(id); } catch (e) { /* partial data */ } return { id, name: p.name, short: shortName({ id, name: p.name }), rank: p.rank || null, status: st.text, live: !!st.live }; })),
     };
   }
-  window.BaselineApp = { boot, diffLive: (a, b) => diffLive(a, b), get data() { return D; }, widget: widgetSummary,
+  window.BaselineApp = { boot, catchUp, checkBuild, get model() { return MODEL; }, get extra() { return EXTRA; }, diffLive: (a, b) => diffLive(a, b), get data() { return D; }, widget: widgetSummary,
     wtaGroups: async (tid, year) => { const t = DW.tournaments.find((x) => x.id === String(tid)); const j = await espnJson(`${SERVICE()}/wta/matches/${tid}/${year}`, 60e3); const ev = wtaEvent({ ...t, year }, j).event; return { groups: ev.groups.map((g) => g.name + ': ' + g.rows.map((r) => `${r.pos}. ${r.players.map((p) => p.name.split(' ').pop()).join('/')} ${r.matches}`).join(', ')), bracket: ev.draws && ev.draws.rounds.map((r) => r.name + ' ' + r.matches.length) }; },
     espnEvent: async (tid, year) => { const t = tById(tid); delete S.espn[tid + ':' + year]; await loadEspnEvent(t, year); const E = S.espn[tid + ':' + year]; return E.ev ? { name: E.ev.name, where: E.ev.where, matches: E.ev.matches.length } : E; } };
   boot();

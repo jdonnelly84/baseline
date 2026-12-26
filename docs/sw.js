@@ -1,11 +1,20 @@
 // Keeps the app opening offline. Always tries the network first, so a new version shows up on the next launch.
-const CACHE = 'baseline-202611190557';
-const SHELL = ['./', 'app.css?v=202611190557', 'app.js?v=202611190557', 'pwa-loader.js?v=202611190557', 'manifest.webmanifest', 'icon-180.png'];
+const CACHE = 'baseline-202612262333', FONTS = 'baseline-fonts';
+const SHELL = ['./', 'app.css?v=202612262333', 'events.js?v=202612262333', 'predict.js?v=202612262333', 'app.js?v=202612262333', 'pwa-loader.js?v=202612262333', 'manifest.webmanifest', 'icon-180.png'];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
-self.addEventListener('activate', (e) => e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())));
+self.addEventListener('activate', (e) => e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE && k !== FONTS).map((k) => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', (e) => {
   const u = new URL(e.request.url);
-  if (u.origin !== location.origin || e.request.method !== 'GET') return;
+  // Lettering from Google: kept on the phone after the first time, so the app looks right offline too
+  if (e.request.method === 'GET' && (u.hostname === 'fonts.googleapis.com' || u.hostname === 'fonts.gstatic.com')) {
+    e.respondWith(caches.open(FONTS).then((c) => c.match(e.request).then((hit) => {
+      const net = fetch(e.request).then((r) => { if (r.ok || r.type === 'opaque') c.put(e.request, r.clone()); return r; });
+      if (hit) { if (u.hostname === 'fonts.googleapis.com') e.waitUntil(net.catch(() => {})); return hit; }
+      return net;
+    })));
+    return;
+  }
+  if (u.origin !== location.origin || e.request.method !== 'GET' || u.pathname.endsWith('/version.json')) return;
   // Pages lets browsers reuse a page for 10 minutes; ask it to re-check the page itself so updates show at once.
   const req = e.request.mode === 'navigate' ? new Request(e.request, { cache: 'no-cache' }) : e.request;
   e.respondWith(fetch(req).then((r) => { const copy = r.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); return r; }).catch(() => caches.match(e.request)));

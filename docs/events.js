@@ -199,7 +199,7 @@
           if (/^\{\||^\|\}|^\|\+/.test(line)) continue;
           if (/^[|!]/.test(line)) {
             if (line[0] === '!') head = true;
-            for (const raw of splitCells(line.slice(1))) cells.push(raw);
+            for (const raw of splitCells(line.replace(/^\|\||^[|!]/, ''))) cells.push(raw);
           } else if (cells.length) cells[cells.length - 1] += '\n' + line;
         }
         return { head, cells };
