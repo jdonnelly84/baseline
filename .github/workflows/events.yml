@@ -1,0 +1,42 @@
+# Between the full runs: re-reads team events and exhibitions every 20 minutes while one is on (results, line-ups and
+# start times, for the app and its alerts). Publishes only if something changed.
+name: Team events and exhibitions
+on:
+  schedule:
+    - cron: '5,25,45 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: model
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: model
+          path: model
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node cloud/build-events.mjs model
+      - name: Publish
+        working-directory: model
+        run: |
+          git diff --quiet && [ -z "$(git status --porcelain)" ] && exit 0
+          git config user.name "baseline-bot"
+          git config user.email "baseline-bot@users.noreply.github.com"
+          git checkout --orphan fresh
+          git add -A
+          git commit -q -m "Predictions and events"
+          git push -q --force origin fresh:model
+      - name: Keep the schedule on
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable events.yml --repo "$GITHUB_REPOSITORY" || true

@@ -1,5 +1,5 @@
 // The cloud job: runs on GitHub for free every few hours (.github/workflows/model.yml), no computer of yours involved.
-//   node cloud/build-model.mjs <folder>      reads and updates <folder>/hist.json.gz, writes model.json, h2h.json, extra.json
+//   node cloud/build-model.mjs <folder>      reads and updates <folder>/hist.json.gz, writes model.json, h2h.json, extra.json, alerts.json
 // Sources: ESPN (results), Wikipedia (entries, team events, exhibitions), the app's own ATP data, and the WTA through the app's Worker.
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { gzipSync, gunzipSync } from 'node:zlib';
@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { fetchBoards, espnRankings, getJson } from './espn.mjs';
 import { run, keyOf, major, norm } from './model.mjs';
 import * as F from './fields.mjs';
+import { alertList } from './alerts.mjs';
 const EV = createRequire(import.meta.url)('./events.cjs');
 
 const DIR = process.argv[2] || '.'; const DAY = 864e5; const now = new Date(process.env.MODEL_NOW || Date.now()); const today = now.toISOString().slice(0, 10);
@@ -166,4 +167,4 @@ out.wikiPages = Object.fromEntries(Object.entries(wiki).filter(([, w]) => w).map
 const ok = (t) => out[t] && Object.keys(out[t].ratings).length > 200; if (!ok('atp') && !ok('wta')) throw new Error('No ratings: keeping the previous model');
 if (existsSync(`${DIR}/model.json`)) { const old = read('model.json'); for (const t of ['atp', 'wta']) { if (!ok(t)) out[t] = old[t]; else if (!Object.keys(out[t].fields).length && old[t]) out[t].fields = old[t].fields; } }
 const put = (f, o) => { const s = JSON.stringify(o); writeFileSync(`${DIR}/${f}`, s); console.log(f, Math.round(s.length / 1024) + ' KB, zipped', Math.round(gzipSync(s).length / 1024) + ' KB'); };
-put('model.json', out); put('h2h.json', heads); put('extra.json', { v: 1, at: out.at, events: extra }); writeFileSync(`${DIR}/hist.json.gz`, gzipSync(JSON.stringify(hist), { level: 9 }));
+put('model.json', out); put('h2h.json', heads); put('extra.json', { v: 1, at: out.at, events: extra }); put('alerts.json', alertList(extra, D, now)); writeFileSync(`${DIR}/hist.json.gz`, gzipSync(JSON.stringify(hist), { level: 9 }));
