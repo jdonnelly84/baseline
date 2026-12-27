@@ -1545,6 +1545,7 @@ const tabKey = S.tab + '|' + (S.view ? S.view.id + S.view.sub : S.scoresSub + S.
       <section class="stack"><div class="section-h"><h2>Notify me when</h2></div>
         <div class="list">${[['start', 'A match starts', 'When one of your players walks on court'], ['sets', 'Each set ends', 'Set-by-set score updates'], ['result', 'A match finishes', 'Final score and who won'], ['schedule', 'Their next match is scheduled', 'Court and start time in your time zone']].map(([k, l, d]) => `<div class="toggle-row"><div class="lbl"><b>${l}</b><small>${d}</small></div><button class="switch ${S.notif[k] ? 'on' : ''}" role="switch" aria-checked="${!!S.notif[k]}" data-notif="${k}" aria-label="${l}"></button></div>`).join('')}
           ${notifRow(perm)}
+          <div class="toggle-row"><div class="lbl"><b>Team events and exhibitions</b><small>United Cup, Davis Cup, Six Kings Slam and so on: you get start times and results, but not each set. Results usually arrive within an hour or so.</small></div></div>
         </div>
         <button class="btn ghost" data-testnotif>${ICON.bell} Preview an alert</button>
       </section>

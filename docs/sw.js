@@ -1,6 +1,6 @@
 // Keeps the app opening offline. Always tries the network first, so a new version shows up on the next launch.
-const CACHE = 'baseline-202612262333', FONTS = 'baseline-fonts';
-const SHELL = ['./', 'app.css?v=202612262333', 'events.js?v=202612262333', 'predict.js?v=202612262333', 'app.js?v=202612262333', 'pwa-loader.js?v=202612262333', 'manifest.webmanifest', 'icon-180.png'];
+const CACHE = 'baseline-202612262355', FONTS = 'baseline-fonts';
+const SHELL = ['./', 'app.css?v=202612262355', 'events.js?v=202612262355', 'predict.js?v=202612262355', 'app.js?v=202612262355', 'pwa-loader.js?v=202612262355', 'manifest.webmanifest', 'icon-180.png'];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener('activate', (e) => e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE && k !== FONTS).map((k) => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', (e) => {
